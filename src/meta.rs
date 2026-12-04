@@ -1326,7 +1326,7 @@ async fn run_repair(node: &MetadataNode, state: &MetadataStateMachine, repair: R
                 .collect::<BTreeSet<_>>()
         })
         .unwrap_or_default();
-    let mut active_targets = active_chunk_servers(state)
+    let mut active_targets = active_chunk_servers(state, now_millis())
         .into_iter()
         .filter(|server| {
             !record
@@ -1712,7 +1712,7 @@ fn apply_allocate_chunk(
         shard_size,
         now_ms,
     } = args;
-    let active = active_chunk_servers(state);
+    let active = active_chunk_servers(state, now_ms);
     let session = state
         .upload_sessions
         .get_mut(&upload_id)
@@ -2308,8 +2308,10 @@ fn prune_repair(record: &ChunkRecord, repairs: &mut BTreeMap<String, RepairTask>
     }
 }
 
-fn active_chunk_servers(state: &MetadataStateMachine) -> Vec<ChunkServerState> {
-    let now_ms = now_millis();
+/// Chunkservers whose last heartbeat is within the liveness window of
+/// `now_ms`, least used first. State-machine applies must pass the command's
+/// timestamp, never the wall clock, so every replica picks the same servers.
+fn active_chunk_servers(state: &MetadataStateMachine, now_ms: u64) -> Vec<ChunkServerState> {
     let mut servers = state
         .chunk_servers
         .values()
@@ -2493,4 +2495,120 @@ async fn delete_chunk(channels: &ChannelCache, addr: &str, chunk_id: &str) -> Re
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A timestamp decades in the past: replaying commands stamped with it
+    /// stands in for a replica applying the log long after the leader did.
+    const LOGGED_AT_MS: u64 = 1_000_000_000;
+    const STALE_HEARTBEAT_MS: u64 = LOGGED_AT_MS - ACTIVE_CHUNKSERVER_WINDOW_MS - 1;
+
+    fn heartbeat(node_id: &str, used: u64, now_ms: u64) -> MetadataCommand {
+        MetadataCommand::Heartbeat {
+            node_id: node_id.to_string(),
+            addr: format!("{node_id}.test:1"),
+            capacity: 1 << 30,
+            used,
+            inventory: None,
+            inventory_digest: String::new(),
+            now_ms,
+        }
+    }
+
+    fn begin_upload(
+        upload_id: &str,
+        replication_factor: u32,
+        erasure: (u32, u32),
+    ) -> MetadataCommand {
+        MetadataCommand::BeginUpload {
+            upload_id: upload_id.to_string(),
+            path: format!("/{upload_id}"),
+            mode: UploadModeModel::Create,
+            replication_factor,
+            chunk_size: 1024,
+            data_shards: erasure.0,
+            parity_shards: erasure.1,
+            now_ms: LOGGED_AT_MS,
+            lease_ttl_ms: LEASE_TTL_MS,
+        }
+    }
+
+    fn allocate_chunk(upload_id: &str, shards: usize) -> MetadataCommand {
+        MetadataCommand::AllocateChunk {
+            upload_id: upload_id.to_string(),
+            chunk_id: format!("{upload_id}-chunk"),
+            size: 10,
+            checksum: "checksum".to_string(),
+            shard_chunk_ids: (0..shards)
+                .map(|i| format!("{upload_id}-shard-{i}"))
+                .collect(),
+            shard_checksums: (0..shards).map(|i| format!("checksum-{i}")).collect(),
+            shard_size: if shards > 0 { 5 } else { 0 },
+            now_ms: LOGGED_AT_MS + 1,
+        }
+    }
+
+    fn placement_nodes(response: MetadataResponse) -> Vec<String> {
+        match response {
+            MetadataResponse::ChunkPlacement(placement) if placement.shards.is_empty() => placement
+                .replicas
+                .into_iter()
+                .map(|replica| replica.node_id)
+                .collect(),
+            MetadataResponse::ChunkPlacement(placement) => placement
+                .shards
+                .into_iter()
+                .map(|shard| shard.node.node_id)
+                .collect(),
+            other => panic!("expected a chunk placement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunk_placement_is_decided_by_the_log_not_the_wall_clock() {
+        let log = [
+            heartbeat("chunk-a", 30, LOGGED_AT_MS),
+            heartbeat("chunk-b", 10, LOGGED_AT_MS),
+            heartbeat("chunk-c", 20, LOGGED_AT_MS),
+            // Least used, but already outside the liveness window when the
+            // allocations below were logged.
+            heartbeat("chunk-stale", 0, STALE_HEARTBEAT_MS),
+            begin_upload("replicated", 2, (0, 0)),
+            allocate_chunk("replicated", 0),
+            begin_upload("erasure", 1, (2, 1)),
+            allocate_chunk("erasure", 3),
+        ];
+        let replay = || {
+            let mut state = MetadataStateMachine::default();
+            let mut placements = Vec::new();
+            for command in log.iter().cloned() {
+                let is_allocation = matches!(command, MetadataCommand::AllocateChunk { .. });
+                let response = apply_command(&mut state, command).expect("command applies");
+                if is_allocation {
+                    placements.push(placement_nodes(response));
+                }
+            }
+            (state, placements)
+        };
+
+        // Every replica must reach the placement the leader computed when
+        // the commands were logged, however long after that it applies them.
+        let (state, placements) = replay();
+        assert_eq!(
+            placements,
+            [
+                vec!["chunk-b", "chunk-c"],
+                vec!["chunk-b", "chunk-c", "chunk-a"]
+            ]
+        );
+        let (replayed_state, replayed_placements) = replay();
+        assert_eq!(replayed_placements, placements);
+        assert_eq!(
+            serde_json::to_value(&replayed_state).unwrap(),
+            serde_json::to_value(&state).unwrap()
+        );
+    }
 }
