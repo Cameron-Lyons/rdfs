@@ -48,11 +48,7 @@ pub struct ChunkStore {
 }
 
 impl ChunkStore {
-    pub async fn open(
-        _node_id: String,
-        data_dir: impl AsRef<Path>,
-        capacity: u64,
-    ) -> Result<Arc<Self>> {
+    pub async fn open(data_dir: impl AsRef<Path>, capacity: u64) -> Result<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(data_dir.join("chunks")).await?;
         let mut options = Options::default();
@@ -298,11 +294,8 @@ struct ChunkServerInner {
 
 impl ChunkServer {
     pub async fn open(config: ChunkServerConfig) -> Result<Self> {
-        // Binding up front means `addr()` (and therefore heartbeats) reports
-        // the real port even when the config asked for an ephemeral one.
         let (incoming, addr) = crate::net::bind_server(&config.addr)?;
-        let store =
-            ChunkStore::open(config.node_id.clone(), config.data_dir, config.capacity).await?;
+        let store = ChunkStore::open(config.data_dir, config.capacity).await?;
         let (shutdown, _) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(ChunkServerInner {
@@ -367,8 +360,6 @@ pub async fn send_chunk(
     let header_message = pb::PutChunkRequest {
         item: Some(pb::put_chunk_request::Item::Header(header)),
     };
-    // Frames are cut from the chunk lazily so only one frame is duplicated
-    // at a time instead of a second copy of the whole chunk.
     let frames = stream::unfold((data, 0usize), |(data, start)| async move {
         if start >= data.len() {
             return None;
@@ -552,9 +543,6 @@ impl pb::chunk_service_server::ChunkService for ChunkGrpc {
             })),
         };
 
-        // The chunk is streamed straight from disk and hashed as it goes; a
-        // trailing error is emitted if the bytes no longer match the recorded
-        // checksum so readers fail over to another replica.
         let state = GetChunkState {
             file,
             hasher: Sha256::new(),
@@ -618,11 +606,7 @@ struct GetChunkState {
 
 async fn heartbeat_loop(server: ChunkServer) {
     let mut leader_hint = None::<String>;
-    // The `(leader addr, digest)` pair acknowledged by the last successful
-    // heartbeat. While it matches, heartbeats carry liveness only; the full
-    // inventory is sent when it changes, when the leader moves, or when the
-    // leader asks for a resend.
-    let mut acked = None::<(String, String)>;
+    let mut acked_leader_and_digest = None::<(String, String)>;
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     let mut shutdown = server.inner.shutdown.subscribe();
 
@@ -646,7 +630,8 @@ async fn heartbeat_loop(server: ChunkServer) {
 
         let mut delivered = false;
         for addr in targets {
-            let include_inventory = acked.as_ref() != Some(&(addr.clone(), digest.clone()));
+            let include_inventory =
+                acked_leader_and_digest.as_ref() != Some(&(addr.clone(), digest.clone()));
             let request = pb::HeartbeatRequest {
                 node_id: server.inner.node_id.clone(),
                 addr: server.inner.addr.clone(),
@@ -671,7 +656,7 @@ async fn heartbeat_loop(server: ChunkServer) {
             match send_heartbeat(&server, &addr, request).await {
                 Ok(response) => {
                     leader_hint = Some(addr.clone());
-                    acked = if response.resend_inventory {
+                    acked_leader_and_digest = if response.resend_inventory {
                         None
                     } else {
                         Some((addr, digest.clone()))

@@ -58,7 +58,8 @@ pub struct ChunkRefModel {
     pub size: u64,
     pub checksum: String,
     pub replicas: Vec<ReplicaPointer>,
-    /// Set for erasure-coded chunks; `replicas` is empty in that case.
+    /// Set for erasure-coded chunks. `replicas` is then empty and `chunk_id`
+    /// is logical: only the shards have chunk records.
     #[serde(default)]
     pub erasure: Option<ErasureRefModel>,
 }

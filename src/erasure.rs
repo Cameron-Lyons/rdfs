@@ -315,7 +315,6 @@ mod tests {
             .collect()
     }
 
-    /// Every subset of `m` erased shards must reconstruct exactly.
     fn erasure_combinations(total: usize, erase: usize) -> Vec<Vec<usize>> {
         let mut out = Vec::new();
         let mut stack = vec![(0usize, Vec::new())];
@@ -340,7 +339,6 @@ mod tests {
             assert_eq!(gf_mul(a, 1), a);
             assert_eq!(gf_mul(a, 0), 0);
         }
-        // Spot-check distributivity on a sample of triples.
         for a in (1..=255u8).step_by(7) {
             for b in (1..=255u8).step_by(11) {
                 for c in (1..=255u8).step_by(13) {
