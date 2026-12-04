@@ -8,9 +8,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
-/// Every server binds an ephemeral port and each cluster lives in its own
-/// temp directory, so tests are independent of each other and of any other
-/// test process running on the machine.
 const EPHEMERAL: &str = "127.0.0.1:0";
 
 struct TestCluster {
@@ -125,9 +122,6 @@ async fn start_cluster() -> anyhow::Result<TestCluster> {
     let root_dir = std::env::temp_dir().join(format!("rdfs-test-{}", unique_id("cluster")));
     tokio::fs::create_dir_all(&root_dir).await?;
 
-    // Nodes 2 and 3 open (and bind) first so the bootstrap node can be
-    // given their real addresses; each node adds its own bound address to
-    // its peer map when it opens.
     let mut meta_nodes = Vec::new();
     for id in [2u64, 3] {
         let peers = meta_nodes
@@ -253,7 +247,6 @@ async fn large_multi_chunk_files_round_trip() -> anyhow::Result<()> {
     let reader = client.open_reader("/big/blob.bin").await?;
     assert_eq!(reader.read_all().await?, expected);
 
-    // Streaming yields the same bytes chunk by chunk.
     let mut streamed = Vec::new();
     let mut chunks = std::pin::pin!(reader.stream());
     while let Some(chunk) = chunks.try_next().await? {
@@ -261,8 +254,6 @@ async fn large_multi_chunk_files_round_trip() -> anyhow::Result<()> {
     }
     assert_eq!(streamed, expected);
 
-    // Range reads: within one chunk, across the chunk boundary, and past
-    // the end of the file.
     let chunk_size = 8 * 1024 * 1024u64;
     assert_eq!(reader.read_range(5, 100).await?, expected[5..105]);
     assert_eq!(
@@ -286,7 +277,6 @@ async fn appends_extend_committed_files() -> anyhow::Result<()> {
     let client = Client::new(cluster.meta_addrs.clone())?;
     let _ = client.mkdir("/logs").await?;
 
-    // Small chunks so appends span chunk boundaries.
     let options = WriteOptions {
         chunk_size: 1024,
         ..WriteOptions::default()
@@ -298,7 +288,6 @@ async fn appends_extend_committed_files() -> anyhow::Result<()> {
     writer.write(&expected).await?;
     writer.commit().await?;
 
-    // Two appends: one small, one crossing several chunk boundaries.
     for extra_len in [10usize, 5000] {
         let extra = patterned_bytes(extra_len);
         let mut writer = client
@@ -314,7 +303,6 @@ async fn appends_extend_committed_files() -> anyhow::Result<()> {
     let reader = client.open_reader("/logs/app.log").await?;
     assert_eq!(reader.read_all().await?, expected);
 
-    // Appending to a missing file fails.
     assert!(
         client
             .append_writer("/logs/missing.log", options)
@@ -349,15 +337,12 @@ async fn write_at_overwrites_arbitrary_ranges() -> anyhow::Result<()> {
         expected[offset..end].copy_from_slice(data);
     };
 
-    // Within one chunk, across a chunk boundary, at the very start, growing
-    // past EOF (4000 + 500 leaves the file 4500 bytes long), and a pure
-    // append at the resulting EOF.
-    for (offset, len) in [
-        (100usize, 50usize),
-        (1000, 100),
-        (0, 7),
-        (4000, 500),
-        (4500, 40),
+    for (case, offset, len) in [
+        ("within one chunk", 100usize, 50usize),
+        ("across a chunk boundary", 1000, 100),
+        ("at the very start", 0, 7),
+        ("growing past EOF to 4500 bytes", 4000, 500),
+        ("appending at EOF", 4500, 40),
     ] {
         let data = vec![offset as u8 ^ 0x5a; len];
         client
@@ -368,11 +353,10 @@ async fn write_at_overwrites_arbitrary_ranges() -> anyhow::Result<()> {
         assert_eq!(
             reader.read_all().await?,
             expected,
-            "offset {offset} len {len}"
+            "{case}: offset {offset} len {len}"
         );
     }
 
-    // Writing past EOF (leaving a hole) is rejected.
     assert!(
         client
             .write_at("/rw/data.bin", expected.len() as u64 + 1, b"x")
@@ -390,8 +374,6 @@ async fn erasure_coded_files_round_trip_and_survive_corruption() -> anyhow::Resu
     let client = Client::new(cluster.meta_addrs.clone())?;
     let _ = client.mkdir("/ec").await?;
 
-    // RS(2,1) across the three chunkservers: one shard per server, 1.5x
-    // storage instead of 3x.
     let options = WriteOptions {
         chunk_size: 1024,
         erasure: Some((2, 1)),
@@ -412,7 +394,6 @@ async fn erasure_coded_files_round_trip_and_survive_corruption() -> anyhow::Resu
     let reader = client.open_reader("/ec/data.bin").await?;
     assert_eq!(reader.read_all().await?, expected);
 
-    // Corrupting one shard on disk forces a parity reconstruction on read.
     let shard_path = first_chunk_path(cluster.root_dir.join("chunk-1").join("chunks")).await?;
     tokio::fs::write(&shard_path, b"corrupt shard bytes").await?;
     let reader = client.open_reader("/ec/data.bin").await?;
@@ -438,9 +419,6 @@ async fn lost_erasure_shards_are_rebuilt_from_parity() -> anyhow::Result<()> {
     writer.write(&expected).await?;
     writer.commit().await?;
 
-    // Losing one chunkserver loses one shard per chunk. Reads keep working
-    // degraded, and the repair loop rebuilds the lost shards from parity
-    // onto the surviving servers.
     cluster.stop_chunk("chunk-1").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -677,8 +655,6 @@ async fn restarted_metadata_node_recovers_from_disk() -> anyhow::Result<()> {
     writer.write(b"persisted across meta restart").await?;
     writer.commit().await?;
 
-    // Restart node 3 from its on-disk state (same data dir, same address),
-    // then stop node 1 so the restarted node is required for quorum.
     let restarted_addr = cluster.stop_meta(3).await?;
     cluster.add_meta(3, &restarted_addr).await?;
     cluster.stop_meta(1).await?;

@@ -382,9 +382,6 @@ impl MetadataNode {
     pub async fn open(config: MetadataNodeConfig) -> Result<Self> {
         tokio::fs::create_dir_all(&config.data_dir).await?;
 
-        // Binding up front means `addr()` reports the real port even when
-        // the config asked for an ephemeral one, and the node's own entry in
-        // the peer map always carries the bound address.
         let (incoming, addr) = crate::net::bind_server(&config.addr)?;
         let mut peers = config.peers;
         peers.insert(config.id, addr.clone());
@@ -1193,7 +1190,6 @@ async fn gc_loop(node: MetadataNode) {
             continue;
         }
 
-        // Cheap idle check before cloning any state.
         let has_due = node
             .inner
             .store
@@ -1267,7 +1263,6 @@ async fn repair_loop(node: MetadataNode) {
             continue;
         }
 
-        // Cheap idle check before cloning any state.
         if node
             .inner
             .store
@@ -1664,8 +1659,6 @@ fn apply_begin_upload(
         (_, None) => bail!("file does not exist"),
     }
 
-    // Appends and range replacements extend an existing manifest, so their
-    // chunks keep the file's original chunk size rather than the caller's.
     let chunk_size = match (mode, existing_file) {
         (UploadModeModel::Append | UploadModeModel::ReplaceRange, Some(file)) => {
             file.info.chunk_size
@@ -1723,8 +1716,6 @@ fn apply_allocate_chunk(
     }
 
     if session.data_shards > 0 {
-        // Erasure-coded session: place one shard per chunkserver, least
-        // used first, so any single server loss costs at most one shard.
         let total = session.data_shards as usize + session.parity_shards as usize;
         if shard_checksums.len() != total || shard_chunk_ids.len() != total {
             bail!(
@@ -1830,8 +1821,6 @@ fn apply_commit_upload(
     let mut chunks = chunks;
     chunks.sort_by_key(|chunk| chunk.offset);
 
-    // Committed offsets are session-relative: contiguous from zero. Where
-    // they land in the file depends on the session mode.
     let mut next_offset = 0u64;
     let mut new_chunks = Vec::with_capacity(chunks.len());
     for chunk in &chunks {
@@ -1910,8 +1899,6 @@ fn apply_commit_upload(
     }
     let old_size = old_file.as_ref().map(|file| file.info.size).unwrap_or(0);
 
-    // Splice the new chunks into the manifest: the byte range
-    // [splice_from, splice_from + spliced_len) of the old file is replaced.
     let (splice_from, spliced_len) = match session.mode {
         UploadModeModel::Create | UploadModeModel::Overwrite => (0, old_size),
         UploadModeModel::Append => (old_size, 0),
@@ -1923,8 +1910,6 @@ fn apply_commit_upload(
         }
     };
     let splice_to = splice_from + spliced_len;
-    // Anything after the replaced range keeps its offset, so a replacement
-    // that is not at the tail must preserve the range's length exactly.
     if splice_to < old_size && new_len != spliced_len {
         bail!("range replacement must preserve length except at end of file");
     }
@@ -1996,8 +1981,6 @@ fn apply_commit_upload(
                 None,
             ),
             Some(erasure) => {
-                // Shards are the physical chunks; the manifest's chunk id is
-                // purely logical and has no record of its own.
                 let peers = erasure
                     .shards
                     .iter()
@@ -2063,9 +2046,6 @@ fn apply_heartbeat(
     } = args;
 
     let Some(inventory) = inventory else {
-        // Liveness-only heartbeat: refresh the server record and ask for a
-        // full inventory if the reported digest diverged from ours (or the
-        // server is unknown, e.g. after a leader restart from snapshot).
         return match state.chunk_servers.get_mut(&node_id) {
             Some(existing) => {
                 existing.addr = addr;
@@ -2334,8 +2314,6 @@ fn file_manifest_to_proto(state: &MetadataStateMachine, file: &FileRecord) -> pb
                     .get(&chunk.chunk_id)
                     .map(|record| &record.replicas)
                     .unwrap_or(&chunk.replicas);
-                // Shard locations come from the shard's live chunk record,
-                // so repairs that moved a shard are reflected in reads.
                 let erasure = chunk.erasure.as_ref().map(|erasure| pb::ErasureInfo {
                     data_shards: erasure.data_shards,
                     parity_shards: erasure.parity_shards,
