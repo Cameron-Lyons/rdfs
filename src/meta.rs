@@ -1305,32 +1305,7 @@ async fn run_repair(node: &MetadataNode, state: &MetadataStateMachine, repair: R
         },
     };
 
-    // Prefer servers that hold neither this chunk nor (for erasure shards)
-    // any peer shard, so one server loss keeps costing at most one shard;
-    // fall back to peer-hosting servers rather than staying under-replicated.
-    let peer_hosts = record
-        .erasure
-        .as_ref()
-        .map(|erasure| {
-            erasure
-                .peers
-                .iter()
-                .filter(|peer| peer.as_str() != record.chunk_id)
-                .filter_map(|peer| state.chunk_records.get(peer))
-                .flat_map(|peer| peer.replicas.iter().map(|replica| replica.node_id.clone()))
-                .collect::<BTreeSet<_>>()
-        })
-        .unwrap_or_default();
-    let mut active_targets = active_chunk_servers(state)
-        .into_iter()
-        .filter(|server| {
-            !record
-                .replicas
-                .iter()
-                .any(|replica| replica.node_id == server.node_id)
-        })
-        .collect::<Vec<_>>();
-    active_targets.sort_by_key(|server| peer_hosts.contains(&server.node_id));
+    let active_targets = repair_targets(state, record, now_millis());
 
     let mut replica_count = record.replicas.len();
     for target in active_targets {
@@ -1356,6 +1331,42 @@ async fn run_repair(node: &MetadataNode, state: &MetadataStateMachine, repair: R
                 .await;
         }
     }
+}
+
+/// Active chunkservers that do not hold `record` yet, in the order repair
+/// should try them.
+fn repair_targets(
+    state: &MetadataStateMachine,
+    record: &ChunkRecord,
+    now_ms: u64,
+) -> Vec<ChunkServerState> {
+    // Prefer servers that hold neither this chunk nor (for erasure shards)
+    // any peer shard, so one server loss keeps costing at most one shard;
+    // fall back to peer-hosting servers rather than staying under-replicated.
+    let peer_hosts = record
+        .erasure
+        .as_ref()
+        .map(|erasure| {
+            erasure
+                .peers
+                .iter()
+                .filter(|peer| peer.as_str() != record.chunk_id)
+                .filter_map(|peer| state.chunk_records.get(peer))
+                .flat_map(|peer| peer.replicas.iter().map(|replica| replica.node_id.clone()))
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let mut targets = active_chunk_servers(state, now_ms)
+        .into_iter()
+        .filter(|server| {
+            !record
+                .replicas
+                .iter()
+                .any(|replica| replica.node_id == server.node_id)
+        })
+        .collect::<Vec<_>>();
+    targets.sort_by_key(|server| peer_hosts.contains(&server.node_id));
+    targets
 }
 
 /// Rebuilds one lost erasure shard from any `data_shards` of its peers.
@@ -1705,7 +1716,7 @@ fn apply_allocate_chunk(
         shard_size,
         now_ms,
     } = args;
-    let active = active_chunk_servers(state);
+    let active = active_chunk_servers(state, now_ms);
     let session = state
         .upload_sessions
         .get_mut(&upload_id)
@@ -2288,8 +2299,10 @@ fn prune_repair(record: &ChunkRecord, repairs: &mut BTreeMap<String, RepairTask>
     }
 }
 
-fn active_chunk_servers(state: &MetadataStateMachine) -> Vec<ChunkServerState> {
-    let now_ms = now_millis();
+/// Chunkservers whose last heartbeat is within the liveness window of
+/// `now_ms`, least used first. State-machine applies must pass the command's
+/// timestamp, never the wall clock, so every replica picks the same servers.
+fn active_chunk_servers(state: &MetadataStateMachine, now_ms: u64) -> Vec<ChunkServerState> {
     let mut servers = state
         .chunk_servers
         .values()
@@ -2471,4 +2484,302 @@ async fn delete_chunk(channels: &ChannelCache, addr: &str, chunk_id: &str) -> Re
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A timestamp decades in the past: replaying commands stamped with it
+    /// stands in for a replica applying the log long after the leader did.
+    const LOGGED_AT_MS: u64 = 1_000_000_000;
+    const STALE_HEARTBEAT_MS: u64 = LOGGED_AT_MS - ACTIVE_CHUNKSERVER_WINDOW_MS - 1;
+
+    fn heartbeat(node_id: &str, used: u64, now_ms: u64) -> MetadataCommand {
+        MetadataCommand::Heartbeat {
+            node_id: node_id.to_string(),
+            addr: format!("{node_id}.test:1"),
+            capacity: 1 << 30,
+            used,
+            inventory: None,
+            inventory_digest: String::new(),
+            now_ms,
+        }
+    }
+
+    fn begin_upload(
+        upload_id: &str,
+        replication_factor: u32,
+        erasure: (u32, u32),
+    ) -> MetadataCommand {
+        MetadataCommand::BeginUpload {
+            upload_id: upload_id.to_string(),
+            path: format!("/{upload_id}"),
+            mode: UploadModeModel::Create,
+            replication_factor,
+            chunk_size: 1024,
+            data_shards: erasure.0,
+            parity_shards: erasure.1,
+            now_ms: LOGGED_AT_MS,
+            lease_ttl_ms: LEASE_TTL_MS,
+        }
+    }
+
+    fn allocate_chunk(upload_id: &str, shards: usize) -> MetadataCommand {
+        MetadataCommand::AllocateChunk {
+            upload_id: upload_id.to_string(),
+            chunk_id: format!("{upload_id}-chunk"),
+            size: 10,
+            checksum: "checksum".to_string(),
+            shard_chunk_ids: (0..shards)
+                .map(|i| format!("{upload_id}-shard-{i}"))
+                .collect(),
+            shard_checksums: (0..shards).map(|i| format!("checksum-{i}")).collect(),
+            shard_size: if shards > 0 { 5 } else { 0 },
+            now_ms: LOGGED_AT_MS + 1,
+        }
+    }
+
+    fn placement_nodes(response: MetadataResponse) -> Vec<String> {
+        match response {
+            MetadataResponse::ChunkPlacement(placement) if placement.shards.is_empty() => placement
+                .replicas
+                .into_iter()
+                .map(|replica| replica.node_id)
+                .collect(),
+            MetadataResponse::ChunkPlacement(placement) => placement
+                .shards
+                .into_iter()
+                .map(|shard| shard.node.node_id)
+                .collect(),
+            other => panic!("expected a chunk placement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunk_placement_is_decided_by_the_log_not_the_wall_clock() {
+        let log = [
+            heartbeat("chunk-a", 30, LOGGED_AT_MS),
+            heartbeat("chunk-b", 10, LOGGED_AT_MS),
+            heartbeat("chunk-c", 20, LOGGED_AT_MS),
+            // Least used, but already outside the liveness window when the
+            // allocations below were logged.
+            heartbeat("chunk-stale", 0, STALE_HEARTBEAT_MS),
+            begin_upload("replicated", 2, (0, 0)),
+            allocate_chunk("replicated", 0),
+            begin_upload("erasure", 1, (2, 1)),
+            allocate_chunk("erasure", 3),
+        ];
+        let replay = || {
+            let mut state = MetadataStateMachine::default();
+            let mut placements = Vec::new();
+            for command in log.iter().cloned() {
+                let is_allocation = matches!(command, MetadataCommand::AllocateChunk { .. });
+                let response = apply_command(&mut state, command).expect("command applies");
+                if is_allocation {
+                    placements.push(placement_nodes(response));
+                }
+            }
+            (state, placements)
+        };
+
+        // Every replica must reach the placement the leader computed when
+        // the commands were logged, however long after that it applies them.
+        let (state, placements) = replay();
+        assert_eq!(
+            placements,
+            [
+                vec!["chunk-b", "chunk-c"],
+                vec!["chunk-b", "chunk-c", "chunk-a"]
+            ]
+        );
+        let (replayed_state, replayed_placements) = replay();
+        assert_eq!(replayed_placements, placements);
+        assert_eq!(
+            serde_json::to_value(&replayed_state).unwrap(),
+            serde_json::to_value(&state).unwrap()
+        );
+    }
+
+    fn chunk_server(node_id: &str, used: u64, last_heartbeat_unix_ms: u64) -> ChunkServerState {
+        ChunkServerState {
+            node_id: node_id.to_string(),
+            addr: format!("{node_id}.test:1"),
+            capacity: 1 << 30,
+            used,
+            last_heartbeat_unix_ms,
+            inventory: BTreeMap::new(),
+            inventory_digest: String::new(),
+        }
+    }
+
+    fn chunk_record(
+        chunk_id: &str,
+        replicas: &[&str],
+        erasure: Option<ErasureGroupLink>,
+    ) -> ChunkRecord {
+        ChunkRecord {
+            chunk_id: chunk_id.to_string(),
+            size: 5,
+            checksum: format!("{chunk_id}-checksum"),
+            desired_replication: if erasure.is_some() { 1 } else { 3 },
+            replicas: replicas
+                .iter()
+                .map(|node_id| ReplicaPointer {
+                    node_id: node_id.to_string(),
+                })
+                .collect(),
+            ref_count: 1,
+            erasure,
+        }
+    }
+
+    fn repair_target_ids(state: &MetadataStateMachine, chunk_id: &str) -> Vec<String> {
+        repair_targets(state, &state.chunk_records[chunk_id], LOGGED_AT_MS)
+            .into_iter()
+            .map(|server| server.node_id)
+            .collect()
+    }
+
+    #[test]
+    fn repair_prefers_servers_without_a_peer_shard() {
+        let mut state = MetadataStateMachine::default();
+        // The peer hosts are the least used servers, so only the peer-shard
+        // rule keeps them behind the others.
+        for (node_id, used) in [("peer-1", 0), ("peer-2", 1), ("free-1", 50), ("free-2", 40)] {
+            state.chunk_servers.insert(
+                node_id.to_string(),
+                chunk_server(node_id, used, LOGGED_AT_MS),
+            );
+        }
+        let peers = ["shard-0", "shard-1", "shard-2"].map(String::from).to_vec();
+        // shard-0 lost its only copy; its peer shards live on peer-1 and peer-2.
+        for (index, replicas) in [&[][..], &["peer-1"], &["peer-2"]].into_iter().enumerate() {
+            let link = ErasureGroupLink {
+                shard_index: index as u32,
+                data_shards: 2,
+                parity_shards: 1,
+                peers: peers.clone(),
+            };
+            state.chunk_records.insert(
+                peers[index].clone(),
+                chunk_record(&peers[index], replicas, Some(link)),
+            );
+        }
+
+        assert_eq!(
+            repair_target_ids(&state, "shard-0"),
+            ["free-2", "free-1", "peer-1", "peer-2"]
+        );
+
+        // With only peer hosts alive, repair still falls back to them rather
+        // than leaving the shard lost.
+        for node_id in ["free-1", "free-2"] {
+            state
+                .chunk_servers
+                .get_mut(node_id)
+                .unwrap()
+                .last_heartbeat_unix_ms = STALE_HEARTBEAT_MS;
+        }
+        assert_eq!(repair_target_ids(&state, "shard-0"), ["peer-1", "peer-2"]);
+    }
+
+    #[test]
+    fn repair_never_targets_servers_already_holding_the_chunk() {
+        let mut state = MetadataStateMachine::default();
+        for (node_id, used) in [("holder", 0), ("other-1", 20), ("other-2", 10)] {
+            state.chunk_servers.insert(
+                node_id.to_string(),
+                chunk_server(node_id, used, LOGGED_AT_MS),
+            );
+        }
+        state.chunk_records.insert(
+            "chunk".to_string(),
+            chunk_record("chunk", &["holder"], None),
+        );
+
+        assert_eq!(repair_target_ids(&state, "chunk"), ["other-2", "other-1"]);
+    }
+
+    fn mkdir_entry(index: u64, path: &str) -> EntryOf<MetaTypeConfig> {
+        EntryOf::<MetaTypeConfig>::new_normal(
+            LogIdOf::<MetaTypeConfig>::new_term_index(1, index),
+            MetadataCommand::Mkdir {
+                path: path.to_string(),
+            },
+        )
+    }
+
+    async fn apply_entries(
+        store: &mut Arc<MetaStore>,
+        entries: Vec<EntryOf<MetaTypeConfig>>,
+    ) -> io::Result<()> {
+        store
+            .apply(stream::iter(
+                entries.into_iter().map(|entry| Ok((entry, None))),
+            ))
+            .await
+    }
+
+    /// Applies only touch the in-memory state machine, so a restarted store
+    /// must rebuild it from the latest snapshot (or an empty namespace) plus
+    /// the committed entries still in the persisted log.
+    #[tokio::test]
+    async fn restart_recovers_state_from_snapshot_plus_log_replay() -> Result<()> {
+        let paths = ["/a", "/b", "/c", "/d"];
+        let entries = paths
+            .iter()
+            .zip(1..)
+            .map(|(path, index)| mkdir_entry(index, path))
+            .collect::<Vec<_>>();
+
+        for snapshot_after in [None, Some(2)] {
+            let split = snapshot_after.unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("rdfs-meta-store-{}", unique_id("test")));
+
+            let expected = {
+                let mut store = MetaStore::open(&dir)?;
+                store.append(entries.clone(), IOFlushed::noop()).await?;
+                apply_entries(&mut store, entries[..split].to_vec()).await?;
+                if snapshot_after.is_some() {
+                    store.get_snapshot_builder().await.build_snapshot().await?;
+                }
+                apply_entries(&mut store, entries[split..].to_vec()).await?;
+                serde_json::to_value(store.state_snapshot().await)?
+            };
+
+            let mut store = MetaStore::open(&dir)?;
+
+            // Recovery starts from the snapshot, not from the state the
+            // store had in memory before it was closed...
+            let (applied, _) = store.applied_state().await?;
+            assert_eq!(applied, snapshot_after.map(|n| entries[n - 1].log_id));
+            let recovered_paths = store
+                .with_state(|state| state.entries.keys().cloned().collect::<Vec<_>>())
+                .await;
+            let snapshot_paths = std::iter::once("/")
+                .chain(paths[..split].iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(recovered_paths, snapshot_paths);
+
+            // ...and every entry after the snapshot is still in the log, so
+            // replaying it rebuilds exactly the pre-restart state.
+            let replay_from = applied.map_or(0, |log_id| log_id.index() + 1);
+            let tail = store
+                .get_log_reader()
+                .await
+                .try_get_log_entries(replay_from..)
+                .await?;
+            assert_eq!(tail.len(), entries.len() - split);
+            apply_entries(&mut store, tail).await?;
+            assert_eq!(
+                serde_json::to_value(store.state_snapshot().await)?,
+                expected
+            );
+
+            drop(store);
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
 }
