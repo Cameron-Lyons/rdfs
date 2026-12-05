@@ -85,6 +85,8 @@ message ChunkPlacement {
 
 message CommitChunk {
   string chunk_id = 1;
+  // Session-relative: a commit's chunks are contiguous from 0, and the
+  // session's UploadMode decides where they land in the file.
   uint64 offset = 2;
   uint64 size = 3;
   string checksum = 4;

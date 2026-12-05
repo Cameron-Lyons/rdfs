@@ -5,11 +5,8 @@ use rdfs::util::unique_id;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// Measures end-to-end write and read throughput against a local 3x3
-/// cluster. Excluded from the default test run; invoke with
-/// `cargo test --release --test upload_bench -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "throughput benchmark, run explicitly"]
+#[ignore = "throughput benchmark; run with `cargo test --release --test upload_bench -- --ignored --nocapture`"]
 async fn upload_throughput_bench() -> anyhow::Result<()> {
     let root_dir = std::env::temp_dir().join(format!("rdfs-bench-{}", unique_id("bench")));
     tokio::fs::create_dir_all(&root_dir).await?;

@@ -737,7 +737,6 @@ async fn read_erasure_chunk(
     }
 
     let mut shards: Vec<Option<Vec<u8>>> = vec![None; coder.total_shards()];
-    // Data shards first: when they all arrive no decoding is needed.
     let shard_size = erasure.shard_size;
     let fetched = stream::iter(
         erasure
@@ -765,7 +764,6 @@ async fn read_erasure_chunk(
         }
     }
 
-    // Walk the parity shards until enough shards are on hand.
     for (index, shard) in erasure.shards.iter().enumerate().skip(coder.data_shards()) {
         if available >= coder.data_shards() {
             break;
