@@ -6,10 +6,10 @@ use tokio::net::TcpSocket;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint};
 
-/// Binds a listener for a gRPC server and returns it with the actual bound
-/// address. Port 0 requests an ephemeral port; the returned address always
-/// carries the real one. `SO_REUSEADDR` is set so a restarted node can
-/// rebind its address while connections from its previous life drain.
+/// Binds a TCP listener for a gRPC server and returns it with the bound
+/// address. Port 0 requests an ephemeral port, and the returned address
+/// contains the assigned port. Sets `SO_REUSEADDR` so a restarted node can
+/// rebind its address while connections from its previous run drain.
 pub fn bind_server(addr: &str) -> Result<(TcpIncoming, String)> {
     let addr: SocketAddr = addr.parse()?;
     let socket = if addr.is_ipv4() {
@@ -25,13 +25,13 @@ pub fn bind_server(addr: &str) -> Result<(TcpIncoming, String)> {
     Ok((incoming, local_addr))
 }
 
-/// Cache of lazily-connected gRPC channels keyed by `host:port`.
+/// Cache of lazily connected gRPC channels keyed by `host:port`.
 ///
-/// A tonic [`Channel`] multiplexes concurrent requests over a single HTTP/2
-/// connection and transparently reconnects after transport failures, so one
-/// cached channel per peer replaces a fresh TCP + HTTP/2 handshake per RPC.
-/// Channels connect lazily: dialing failures surface as `UNAVAILABLE` on the
-/// request that triggered them and the next request retries the connection.
+/// A tonic [`Channel`] multiplexes concurrent requests over one HTTP/2
+/// connection and reconnects after transport failures. Caching one channel
+/// per peer avoids a TCP and HTTP/2 handshake on every RPC. Channels connect
+/// lazily, so dialing failures return `UNAVAILABLE` on the request that
+/// triggers them, and the next request retries the connection.
 #[derive(Default)]
 pub struct ChannelCache {
     channels: RwLock<HashMap<String, Channel>>,
