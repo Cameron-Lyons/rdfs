@@ -36,8 +36,8 @@ impl TestCluster {
         let _ = tokio::fs::remove_dir_all(self.root_dir).await;
     }
 
-    /// Stops the node and returns the address it was serving on, so a
-    /// restart can rebind the exact same address.
+    /// Stops the node and returns the address it was serving on so a restart
+    /// can rebind the same address.
     async fn stop_meta(&mut self, id: u64) -> anyhow::Result<String> {
         let Some(index) = self.meta_nodes.iter().position(|node| node.id() == id) else {
             anyhow::bail!("metadata node {id} not found");
@@ -231,9 +231,9 @@ async fn large_multi_chunk_files_round_trip() -> anyhow::Result<()> {
     let client = Client::new(cluster.meta_addrs.clone())?;
     let _ = client.mkdir("/big").await?;
 
-    // 10 MiB with the default 8 MiB chunk size: the first chunk alone is
-    // larger than tonic's 4 MiB message limit, so this exercises both frame
-    // splitting and multi-chunk manifests.
+    // With the default 8 MiB chunk size, a 10 MiB file has a first chunk
+    // larger than tonic's 4 MiB message limit. This tests both frame splitting
+    // and multi-chunk manifests.
     let expected = patterned_bytes(10 * 1024 * 1024);
     let mut writer = client
         .create_writer("/big/blob.bin", WriteOptions::default())
@@ -440,8 +440,8 @@ async fn lost_erasure_shards_are_rebuilt_from_parity() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits until no erasure shard of any chunk of `path` resolves to
-/// `node_id`, i.e. repair has rebuilt the lost shards elsewhere.
+/// Waits until repair rebuilds the lost erasure shards of `path` on other
+/// nodes so no shard resolves to `node_id`.
 async fn wait_for_erasure_shards_off_node(
     client: &Client,
     path: &str,

@@ -1,15 +1,15 @@
 //! Systematic Reed-Solomon erasure coding over GF(2^8).
 //!
-//! A chunk of data is striped into `k` equally sized data shards and
-//! extended with `m` parity shards; any `k` of the `k + m` shards
-//! reconstruct the original data. The generator matrix is a Vandermonde
-//! matrix normalized so its top `k` rows are the identity, which makes the
-//! code systematic (data shards hold the original bytes) and guarantees
-//! every `k`-row submatrix is invertible.
+//! Encoding stripes a chunk into `k` equally sized data shards and computes
+//! `m` parity shards. Any `k` of the `k + m` shards reconstruct the original
+//! data. The generator matrix is a Vandermonde matrix normalized so its top
+//! `k` rows form the identity matrix. That normalization keeps the original
+//! bytes in the data shards and guarantees that every `k`-row submatrix is
+//! invertible.
 
 use anyhow::{Result, bail};
 
-/// GF(2^8) modulo the AES-friendly primitive polynomial x^8+x^4+x^3+x^2+1.
+/// Primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` for GF(2^8).
 const GF_POLY: u16 = 0x11d;
 
 /// `exp` is doubled so `exp[log a + log b]` never needs a modulo.
@@ -123,8 +123,8 @@ fn matrix_multiply(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
 pub struct ErasureCoder {
     data_shards: usize,
     parity_shards: usize,
-    /// `(data_shards + parity_shards) x data_shards`; the top square is the
-    /// identity.
+    /// Generator matrix of shape `(data_shards + parity_shards) x data_shards`.
+    /// The top `data_shards` rows form the identity matrix.
     matrix: Vec<Vec<u8>>,
 }
 
@@ -201,7 +201,7 @@ impl ErasureCoder {
         shards
     }
 
-    /// Fills in every missing shard from any `data_shards` present ones.
+    /// Reconstructs all missing shards from any `data_shards` present shards.
     pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<()> {
         if shards.len() != self.total_shards() {
             bail!(
@@ -231,8 +231,8 @@ impl ErasureCoder {
             bail!("shards have inconsistent sizes");
         }
 
-        // Rows of the generator matrix for the shards we have; inverting
-        // them maps those shards back onto the original data shards.
+        // Rows of the generator matrix for the available shards. Inverting
+        // this submatrix maps those shards back to the original data shards.
         let submatrix = present
             .iter()
             .map(|(index, _)| self.matrix[*index].clone())

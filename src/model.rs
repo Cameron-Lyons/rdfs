@@ -41,8 +41,9 @@ pub struct ErasureShardModel {
     pub node_id: String,
 }
 
-/// Erasure-coded layout of one chunk: `data_shards + parity_shards` shards
-/// of `shard_size` bytes, any `data_shards` of which reconstruct the chunk.
+/// Erasure-coded layout of one chunk. The chunk is stored as
+/// `data_shards + parity_shards` shards of `shard_size` bytes, and any
+/// `data_shards` of them reconstruct the chunk.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErasureRefModel {
     pub data_shards: u32,
@@ -58,8 +59,9 @@ pub struct ChunkRefModel {
     pub size: u64,
     pub checksum: String,
     pub replicas: Vec<ReplicaPointer>,
-    /// Set for erasure-coded chunks. `replicas` is then empty and `chunk_id`
-    /// is logical: only the shards have chunk records.
+    /// Set for erasure-coded chunks. When set, `replicas` is empty and
+    /// `chunk_id` is a logical identifier because only the shards have chunk
+    /// records.
     #[serde(default)]
     pub erasure: Option<ErasureRefModel>,
 }
@@ -249,7 +251,7 @@ pub struct PendingChunk {
     pub size: u64,
     pub checksum: String,
     pub replicas: Vec<ChunkReplicaAssignment>,
-    /// For erasure-coded sessions: per-shard ids, checksums, and placements.
+    /// Per-shard ids, checksums, and placements for erasure-coded sessions.
     #[serde(default)]
     pub shards: Vec<PendingShard>,
     #[serde(default)]
@@ -264,7 +266,7 @@ pub struct UploadSessionState {
     pub lease_expiry_unix_ms: u64,
     pub chunk_size: u32,
     pub replication_factor: u32,
-    /// Non-zero when the session stores chunks erasure-coded.
+    /// Non-zero when the session stores erasure-coded chunks.
     #[serde(default)]
     pub data_shards: u32,
     #[serde(default)]
@@ -272,15 +274,15 @@ pub struct UploadSessionState {
     pub allocations: BTreeMap<String, PendingChunk>,
 }
 
-/// Ties a shard's chunk record back to its erasure group so a lost shard
-/// can be rebuilt from its peers.
+/// Links a shard's chunk record to its erasure group so repair can rebuild a
+/// lost shard from its peers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErasureGroupLink {
     pub shard_index: u32,
     pub data_shards: u32,
     pub parity_shards: u32,
-    /// Chunk ids of all shards in the group, in index order (including this
-    /// shard's own id at `shard_index`).
+    /// Chunk ids of all shards in the group in index order, including this
+    /// shard's own id at `shard_index`.
     pub peers: Vec<String>,
 }
 
@@ -319,8 +321,9 @@ pub struct ChunkServerState {
     pub used: u64,
     pub last_heartbeat_unix_ms: u64,
     pub inventory: BTreeMap<String, ChunkInventoryEntry>,
-    /// Digest of the last full inventory this server reported, used to
-    /// detect when a liveness-only heartbeat is hiding a divergent inventory.
+    /// Digest of the last full inventory this server reported. The leader
+    /// compares it against liveness-only heartbeats to detect a divergent
+    /// inventory.
     #[serde(default)]
     pub inventory_digest: String,
 }
@@ -467,8 +470,7 @@ pub enum MetadataCommand {
         chunk_id: String,
         size: u64,
         checksum: String,
-        /// For erasure-coded sessions: ids and checksums of the shards, in
-        /// index order.
+        /// Shard ids and checksums in index order for erasure-coded sessions.
         #[serde(default)]
         shard_chunk_ids: Vec<String>,
         #[serde(default)]
@@ -480,8 +482,8 @@ pub enum MetadataCommand {
     CommitUpload {
         upload_id: String,
         chunks: Vec<CommitChunkModel>,
-        /// Byte range of the existing file replaced by this commit; only
-        /// read for `ReplaceRange` sessions.
+        /// Byte range of the existing file replaced by this commit. Read only
+        /// for `ReplaceRange` sessions.
         #[serde(default)]
         replace_from: u64,
         #[serde(default)]

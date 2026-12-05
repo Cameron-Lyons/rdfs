@@ -79,11 +79,11 @@ impl MetaStore {
             load_json(&db, SNAPSHOT_META_KEY)?;
         let snapshot_data: Option<Vec<u8>> = load_json(&db, SNAPSHOT_DATA_KEY)?;
 
-        // The state machine is kept in memory and made durable through
-        // snapshots plus the persisted log: recovery starts from the latest
-        // snapshot (or an empty namespace) and Raft re-applies the remaining
-        // committed log entries. This keeps applies O(entry) instead of
-        // re-serializing the whole state machine on every write.
+        // The state machine stays in memory, and snapshots plus the persisted
+        // log provide durability. Recovery loads the latest snapshot or an
+        // empty namespace, and Raft replays the remaining committed log
+        // entries. This keeps applies O(entry) instead of re-serializing the
+        // whole state machine on every write.
         let state_machine = match &snapshot_data {
             Some(data) => serde_json::from_slice(data)?,
             None => MetadataStateMachine::default(),
@@ -1284,10 +1284,10 @@ async fn repair_loop(node: MetadataNode) {
     }
 }
 
-/// Restores replication for one under-replicated chunk: reads a verified
-/// copy from a surviving replica and pushes it to active chunkservers that
-/// do not hold the chunk yet. A lost erasure shard has no other replica to
-/// copy from, so it is rebuilt from its peer shards instead.
+/// Restores replication for one under-replicated chunk. For replicated
+/// chunks, this reads a verified copy from a surviving replica and pushes it
+/// to active chunkservers that do not hold the chunk yet. A lost erasure
+/// shard has no other replica, so this rebuilds it from its peer shards.
 async fn run_repair(node: &MetadataNode, state: &MetadataStateMachine, repair: RepairTask) {
     let Some(record) = state.chunk_records.get(&repair.chunk_id) else {
         return;
@@ -1305,9 +1305,9 @@ async fn run_repair(node: &MetadataNode, state: &MetadataStateMachine, repair: R
         },
     };
 
-    // Prefer servers that hold neither this chunk nor (for erasure shards)
-    // any peer shard, so one server loss keeps costing at most one shard;
-    // fall back to peer-hosting servers rather than staying under-replicated.
+    // Prefer servers that hold neither this chunk nor any peer shard of an
+    // erasure group, so losing one server costs at most one shard. Fall back
+    // to peer-hosting servers rather than leaving the chunk under-replicated.
     let peer_hosts = record
         .erasure
         .as_ref()
@@ -2191,7 +2191,7 @@ fn reap_expired_uploads(state: &mut MetadataStateMachine, now_ms: u64) {
         .retain(|_, session| session.lease_expiry_unix_ms > now_ms);
 }
 
-/// Adds one manifest reference to a physical chunk, creating its record on
+/// Adds one manifest reference to a physical chunk and creates its record on
 /// first use.
 fn reference_chunk(
     state: &mut MetadataStateMachine,

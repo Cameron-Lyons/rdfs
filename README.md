@@ -1,31 +1,31 @@
 # RDFS
 
-RDFS is now a gRPC-based distributed file store with Raft-backed metadata, immutable chunk replicas, and manifest-based atomic commits.
+RDFS is a gRPC-based distributed file store with Raft-backed metadata, immutable chunk replicas, and manifest-based atomic commits.
 
 ## Components
 
-- `rdfs-meta`: metadata node with the public `MetadataService` plus internal `RaftService`
-- `rdfs-chunk`: chunkserver with streamed chunk upload/download and replica forwarding
+- `rdfs-meta`: metadata node with the public `MetadataService` and internal `RaftService`
+- `rdfs-chunk`: chunkserver with streamed chunk uploads, downloads, and replica forwarding
 - `rdfs-client`: CLI for `mkdir`, `ls`, `put`, `cat`, `rm`, `stat`, and `demo`
-- `rdfs-local`: 3-meta / 3-chunk local cluster harness
+- `rdfs-local`: local cluster runner with 3 metadata nodes and 3 chunkservers
 
 ## Design
 
-- Metadata uses `openraft` with a RocksDB-backed log. The state machine lives in memory and recovers from the latest snapshot plus committed-log replay, so applies stay O(entry) instead of re-serializing the namespace.
-- The state machine stores the namespace, file manifests, upload leases, chunk refcounts, tombstones, repair intents, and chunkserver heartbeats.
+- Metadata uses `openraft` with a RocksDB-backed log. The state machine stays in memory and recovers from the latest snapshot and committed log replay. Applies stay O(entry) instead of re-serializing the namespace.
+- The state machine stores the namespace, file manifests, upload leases, chunk reference counts, tombstones, repair intents, and chunkserver heartbeats.
 - Chunkservers store immutable chunk files on disk with a RocksDB index.
-- Chunk transfers are framed streams (256 KiB messages), so chunks are not bounded by the gRPC message limit and are never buffered whole in memory on the serving path.
-- Writers upload chunks to a primary replica; replicas form a chain that forwards frames downstream while writing, and the primary acknowledges only after the whole chain has verified the chunk.
+- Chunk transfers use framed 256 KiB streams. Chunks can exceed the gRPC message limit, and servers do not buffer whole chunks in memory while serving them.
+- Writers upload chunks to a primary replica. Replicas form a forwarding chain that writes and relays frames downstream. The primary acknowledges the write only after every replica in the chain verifies the chunk.
 - `CommitUpload` atomically swaps the visible file manifest, so uncommitted uploads remain invisible.
-- Reads use leader leases before serving metadata; readers fetch multiple chunks concurrently and verify each against the manifest checksum.
-- Readers report corrupt or unreadable chunk replicas back to metadata so the repair loop can restore replication.
-- Chunkserver heartbeats carry an inventory digest and include the full inventory only when it changes, so steady-state heartbeats are constant-size; reconciliation lets restarted replicas rejoin fresh manifests automatically.
-- All peers talk over cached, lazily-connected gRPC channels instead of dialing per RPC.
-- Metadata membership can be changed online by adding learners, promoting voters, removing dead nodes, and replacing failed voters.
+- Metadata nodes check a leader lease before serving reads. Readers fetch multiple chunks concurrently and verify each chunk against its manifest checksum.
+- Readers report corrupt or unreadable chunk replicas to metadata so the repair loop can restore replication.
+- Chunkserver heartbeats carry an inventory digest and send the full inventory only when it changes, so steady-state heartbeats stay constant in size. Inventory reconciliation adds restarted replicas back to fresh manifests.
+- Peers reuse cached, lazily connected gRPC channels instead of dialing a new connection per RPC.
+- The metadata cluster supports online membership changes: adding learners, promoting voters, removing dead nodes, and replacing failed voters.
 
 ## Client API
 
-The Rust client surface is high-level:
+The Rust client exposes a high-level API:
 
 - `Client::create_writer(path, options)`
 - `Client::overwrite_writer(path, options)`
@@ -34,7 +34,7 @@ The Rust client surface is high-level:
 
 There is no public per-block mutation API.
 
-## Quick Start
+## Quick start
 
 Launch a local cluster:
 
@@ -81,22 +81,22 @@ cargo run --bin rdfs-client -- 127.0.0.1:9500,127.0.0.1:9501,127.0.0.1:9502 meta
 cargo test
 ```
 
-Current test coverage includes:
+The test suite covers:
 
 - path normalization
-- atomic create/write/read/overwrite/delete on a 3-meta / 3-chunk cluster
+- atomic create, write, read, overwrite, and delete operations on a cluster with 3 metadata nodes and 3 chunkservers
 - multi-chunk round trips with chunks larger than the gRPC message limit
 - invisibility of uncommitted uploads
 - single-writer lease enforcement
-- committed reads survive loss of one chunkserver
-- corrupt chunk replicas are detected on read and repaired in the background
-- fresh manifests drop dead replicas after failure reports and pick them back up after chunkserver restart heartbeats
-- uploads fail cleanly when a required chunk replica disappears before replication completes
+- committed reads surviving the loss of one chunkserver
+- detecting corrupt chunk replicas on read and repairing them in the background
+- dropping dead replicas from fresh manifests after failure reports and restoring them after chunkserver restart heartbeats
+- failing uploads without committing when a required chunk replica disappears before replication completes
 - metadata leader failover after a committed write
-- metadata node restart recovering its state from snapshot and log replay
+- metadata node restart recovering state from snapshot and log replay
 - metadata voter replacement restoring quorum after losing a node
 
-## Not In Scope
+## Not in scope
 
 - POSIX/FUSE
 - append or random in-place writes

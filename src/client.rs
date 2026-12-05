@@ -28,10 +28,11 @@ const WRITE_PIPELINE_CHUNKS: usize = 4;
 pub struct WriteOptions {
     pub replication_factor: u32,
     pub chunk_size: u32,
-    /// `Some((data_shards, parity_shards))` stores chunks Reed-Solomon
-    /// erasure-coded across `data + parity` chunkservers instead of fully
-    /// replicated: any `data_shards` of the shards reconstruct a chunk, at a
-    /// storage cost of `(data + parity) / data` instead of
+    /// When set to `Some((data_shards, parity_shards))`, the writer stores
+    /// chunks with Reed-Solomon erasure coding across
+    /// `data_shards + parity_shards` chunkservers instead of replicating them.
+    /// Any `data_shards` of those shards reconstruct a chunk. Storage cost is
+    /// `(data_shards + parity_shards) / data_shards` instead of
     /// `replication_factor`.
     pub erasure: Option<(u32, u32)>,
 }
@@ -239,18 +240,18 @@ impl Client {
             .await
     }
 
-    /// Opens a writer whose committed chunks are appended after the file's
-    /// existing contents. The chunk size is inherited from the file.
+    /// Opens a writer that appends committed chunks after the file's existing
+    /// contents. The writer inherits the file's chunk size.
     pub async fn append_writer(&self, path: &str, options: WriteOptions) -> Result<FileWriter> {
         self.begin_writer(path, pb::UploadMode::Append, options)
             .await
     }
 
-    /// Writes `data` over the file at `offset` (`pwrite` semantics: the file
-    /// grows when the range reaches past the current end, and `offset` may
-    /// be at most the file's size). Existing chunks that partially overlap
-    /// the range are read back and rewritten around it, all under the upload
-    /// session's exclusive lease on the path.
+    /// Writes `data` over the file starting at `offset` with `pwrite`
+    /// semantics. The file grows when the range extends past the current end,
+    /// and `offset` must not exceed the file's size. Under the upload session's
+    /// exclusive lease on the path, the client reads any existing chunks that
+    /// partially overlap the range and rewrites them around `data`.
     pub async fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<pb::FileManifest> {
         let mut writer = self
             .begin_writer(path, pb::UploadMode::ReplaceRange, WriteOptions::default())
@@ -437,13 +438,13 @@ pub struct FileWriter {
     session: pb::UploadSession,
     buffer: Vec<u8>,
     /// Uploads still in flight, oldest first, at most
-    /// [`WRITE_PIPELINE_CHUNKS`] deep. Completions are collected in order so
-    /// `chunks` stays sorted by offset.
+    /// [`WRITE_PIPELINE_CHUNKS`] deep. The writer collects completions in order
+    /// so `chunks` stays sorted by offset.
     inflight: VecDeque<JoinHandle<Result<pb::CommitChunk>>>,
     chunks: Vec<pb::CommitChunk>,
     offset: u64,
-    /// `(replace_from, replace_len)` for range-replacement sessions; only
-    /// read by the metadata service for `ReplaceRange` uploads.
+    /// `(replace_from, replace_len)` for range-replacement sessions. The
+    /// metadata service reads this field only for `ReplaceRange` uploads.
     replace: Option<(u64, u64)>,
 }
 
@@ -483,8 +484,8 @@ impl FileWriter {
         Ok(manifest)
     }
 
-    /// Starts uploading one chunk in the background, first draining the
-    /// oldest in-flight upload when the pipeline is full.
+    /// Starts uploading one chunk in the background. When the pipeline is full,
+    /// this waits for the oldest in-flight upload first.
     async fn spawn_flush(&mut self, data: Vec<u8>) -> Result<()> {
         while self.inflight.len() >= WRITE_PIPELINE_CHUNKS {
             self.collect_oldest().await?;
@@ -517,9 +518,9 @@ impl Drop for FileWriter {
     }
 }
 
-/// Allocates placement for one chunk and stores it: replicated through the
-/// primary's forwarding chain, or striped shard-per-server for
-/// erasure-coded sessions.
+/// Allocates placement for one chunk and stores it. Replicated sessions send
+/// the chunk through the primary replica's forwarding chain. Erasure-coded
+/// sessions stripe one shard per chunkserver.
 async fn upload_chunk(
     client: Client,
     session: pb::UploadSession,
@@ -569,8 +570,8 @@ async fn upload_chunk(
     })
 }
 
-/// Encodes one chunk into `data + parity` shards and uploads every shard to
-/// its own chunkserver concurrently.
+/// Encodes one chunk into `data_shards + parity_shards` shards and uploads
+/// every shard to its assigned chunkserver concurrently.
 async fn upload_erasure_chunk(
     client: Client,
     session: pb::UploadSession,
@@ -657,9 +658,9 @@ impl FileReader {
         &self.manifest
     }
 
-    /// Streams the file as a sequence of chunk-sized byte buffers, fetching
-    /// up to [`READ_AHEAD_CHUNKS`] chunks ahead of the consumer. Memory use
-    /// stays bounded by the read-ahead window regardless of file size.
+    /// Streams the file as chunk-sized byte buffers and reads up to 4 chunks
+    /// ahead of the consumer. Memory use stays bounded by the read-ahead
+    /// window regardless of file size.
     pub fn stream(&self) -> impl Stream<Item = Result<Vec<u8>>> + Send + '_ {
         stream::iter(&self.manifest.chunks)
             .map(|chunk| read_chunk(&self.client, chunk))
@@ -671,9 +672,9 @@ impl FileReader {
         Ok(parts.concat())
     }
 
-    /// Reads `length` bytes starting at `offset`, fetching only the chunks
-    /// that overlap the range. Ranges reaching past the end of the file are
-    /// truncated, matching `pread` semantics.
+    /// Reads `length` bytes starting at `offset` and fetches only the chunks
+    /// that overlap the range. Truncates ranges that extend past the end of
+    /// the file, as in `pread`.
     pub async fn read_range(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
         let end = offset.saturating_add(length);
         let parts = stream::iter(
@@ -718,9 +719,9 @@ async fn read_chunk(client: &Client, chunk: &pb::ChunkRef) -> Result<Vec<u8>> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to read chunk")))
 }
 
-/// Reads an erasure-coded chunk: fetch the data shards (which hold the
-/// original bytes), fall back to parity shards and reconstruction when some
-/// are unreachable or corrupt, and verify the reassembled chunk against the
+/// Reads an erasure-coded chunk from its data shards, which hold the original
+/// bytes. If any data shard is unreachable or corrupt, this fetches parity
+/// shards and reconstructs the chunk, then verifies the result against the
 /// manifest checksum.
 async fn read_erasure_chunk(
     client: &Client,
@@ -789,8 +790,8 @@ async fn read_erasure_chunk(
     Ok(bytes)
 }
 
-/// Fetches one shard and verifies it against its own checksum; failures are
-/// reported to the metadata service so the shard gets rebuilt.
+/// Fetches one shard and verifies its checksum. On failure, this reports the
+/// replica to the metadata service so repair can rebuild the shard.
 async fn fetch_shard(
     client: &Client,
     shard: &pb::ErasureShard,
@@ -837,8 +838,8 @@ async fn fetch_shard(
 }
 
 /// Reads one replica end to end and verifies the bytes against the manifest
-/// checksum. Any transport, stream, or integrity error is returned so the
-/// caller can fail over to the next replica.
+/// checksum. Returns transport, stream, and integrity errors so the caller
+/// can fail over to the next replica.
 async fn read_replica(
     client: &Client,
     replica: &pb::ChunkReplica,
