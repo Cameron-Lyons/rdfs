@@ -21,9 +21,8 @@ use tonic::transport::{Channel, Server};
 use tonic::{Request, Response, Status};
 
 const CHUNK_KEY_PREFIX: &str = "chunk/";
-/// Size of individual data frames on streaming chunk transfers. Frames must
-/// stay well under tonic's 4 MiB message limit while chunks themselves can be
-/// arbitrarily large.
+/// Size of individual data frames on streaming chunk transfers. Frames stay
+/// under tonic's 4 MiB message limit while chunks can be any size.
 pub const TRANSFER_FRAME_SIZE: usize = 256 * 1024;
 /// Depth of the forwarding queue between an incoming chunk stream and the
 /// downstream replica, in frames.
@@ -76,9 +75,9 @@ impl ChunkStore {
         }))
     }
 
-    /// Starts writing a chunk of a declared size and checksum. Data is
-    /// appended incrementally and hashed as it arrives; the chunk becomes
-    /// visible atomically once [`ChunkWriter::finish`] verifies it.
+    /// Starts writing a chunk with a declared size and checksum. Callers append
+    /// data as it arrives while the writer hashes it. The chunk becomes visible
+    /// atomically once [`ChunkWriter::finish`] verifies its size and checksum.
     pub async fn begin_write(
         self: &Arc<Self>,
         chunk_id: &str,
@@ -115,7 +114,8 @@ impl ChunkStore {
         })
     }
 
-    /// Reserves `size` bytes against capacity, failing when the store is full.
+    /// Reserves `size` bytes against capacity and returns an error if the store
+    /// is full.
     fn reserve(&self, size: u64) -> Result<()> {
         let mut current = self.used_bytes.load(Ordering::Relaxed);
         loop {
@@ -375,8 +375,8 @@ pub async fn send_chunk(
     Ok(response.into_inner())
 }
 
-/// Streams incoming chunk frames onward to the next replica in the chain
-/// while the local server writes them, so replication is pipelined instead of
+/// Streams incoming chunk frames to the next replica in the chain while the
+/// local server writes them. This pipelines replication instead of using
 /// store-and-forward.
 struct ChunkForwarder {
     tx: mpsc::Sender<pb::PutChunkRequest>,
@@ -428,9 +428,9 @@ impl ChunkForwarder {
     }
 
     /// Closes the forward stream and waits for the downstream replica chain
-    /// to acknowledge the chunk. If the forwarder is dropped without calling
-    /// this, closing the stream makes the downstream server reject the
-    /// truncated chunk on its own.
+    /// to acknowledge the chunk. Dropping the forwarder without calling
+    /// `finish` closes the stream early, so the downstream server rejects the
+    /// truncated chunk.
     async fn finish(self) -> Result<()> {
         let Self { tx, task } = self;
         drop(tx);
