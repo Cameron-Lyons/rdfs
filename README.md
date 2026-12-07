@@ -29,10 +29,10 @@ The Rust client exposes a high-level API:
 
 - `Client::create_writer(path, options)`
 - `Client::overwrite_writer(path, options)`
+- `Client::append_writer(path, options)`
+- `Client::write_at(path, offset, data)` for chunk-aligned range replacement
 - `Client::open_reader(path)`
 - `Client::stat/list/mkdir/delete`
-
-There is no public per-block mutation API.
 
 ## Quick start
 
@@ -99,6 +99,5 @@ The test suite covers:
 ## Not in scope
 
 - POSIX/FUSE
-- append or random in-place writes
 - follower-served linearizable reads
 - metadata sharding
