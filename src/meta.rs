@@ -24,6 +24,7 @@ use openraft::storage::{
 use openraft::{
     BasicNode, ChangeMembers, Config, EntryPayload, ReadPolicy, SnapshotMeta, StoredMembership,
 };
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use rocksdb::{DB, Options};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -1022,7 +1023,7 @@ impl pb::raft_service_server::RaftService for InternalRaftGrpc {
             .append_entries(rpc)
             .await
             .map_err(|e| Status::internal(format!("Raft error: {}", e)))?;
-        let response = openraft::raft::AppendEntriesResponse::from(result);
+        let response = AppendEntriesResponse::from(result);
         Ok(Response::new(pb::JsonEnvelope {
             json: encode_json(&response)?,
         }))
@@ -1115,7 +1116,7 @@ impl RaftNetworkV2<MetaTypeConfig> for MetaNetworkClient {
             .await
             .map_err(map_transport_error::<MetaTypeConfig>)?;
 
-        let append_resp: openraft::raft::AppendEntriesResponse<MetaTypeConfig> =
+        let append_resp: AppendEntriesResponse<MetaTypeConfig> =
             decode_json(response.into_inner().json).map_err(network_error)?;
         Ok(append_resp.into_append_result(prev_log_id, last_log_id))
     }
