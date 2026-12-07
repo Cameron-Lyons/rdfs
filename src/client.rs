@@ -887,3 +887,7 @@ fn status_leader_hint(status: &Status) -> Option<String> {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "readme_sync.rs"]
+mod readme_sync;
