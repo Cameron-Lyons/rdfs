@@ -5,18 +5,32 @@ permissions:
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+    - name: Reject duplicate Rust workflows
+      run: |
+        set -euo pipefail
+        # rust-ci.yml was a second overlapping pipeline that needed three
+        # fixup commits (toolchain flags, a no-op manifest matrix, native
+        # deps) while rust.yml already ran the same checks. Keep one.
+        matches=(.github/workflows/rust*.yml)
+        if [ "${#matches[@]}" -ne 1 ] || [ "${matches[0]}" != ".github/workflows/rust.yml" ]; then
+          echo "expected only .github/workflows/rust.yml; found:"
+          printf '  %s\n' "${matches[@]}"
+          echo "merge fmt/clippy/build/test/audit into rust.yml instead of adding another workflow"
+          exit 1
+        fi
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy, rustfmt
@@ -27,11 +41,11 @@ jobs:
     - name: Check formatting
       run: cargo fmt --all -- --check
     - name: Clippy
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo clippy --all-targets --all-features -- -D warnings
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --all-targets --all-features
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test
 
   audit:
     runs-on: ubuntu-latest
