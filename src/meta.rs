@@ -129,6 +129,17 @@ impl MetaStore {
         let state = self.state_machine.read().await;
         f(&state)
     }
+
+    async fn delete_log_range(&self, range: impl RangeBounds<u64>) -> io::Result<()> {
+        let mut log_guard = self.log.write().await;
+        let keys: Vec<u64> = log_guard.range(range).map(|(idx, _)| *idx).collect();
+        let mut batch = rocksdb::WriteBatch::default();
+        for key in keys {
+            log_guard.remove(&key);
+            batch.delete(log_key(key));
+        }
+        self.db.write(batch).map_err(rocksdb_err_to_io)
+    }
 }
 
 impl RaftLogReader<MetaTypeConfig> for Arc<MetaStore> {
@@ -237,36 +248,13 @@ impl RaftLogStorage<MetaTypeConfig> for Arc<MetaStore> {
         last_log_id: Option<LogIdOf<MetaTypeConfig>>,
     ) -> io::Result<()> {
         let start_index = last_log_id.map(|log_id| log_id.index() + 1).unwrap_or(0);
-        let mut log_guard = self.log.write().await;
-        let keys: Vec<u64> = log_guard
-            .range(start_index..)
-            .map(|(idx, _)| *idx)
-            .collect();
-        let mut batch = rocksdb::WriteBatch::default();
-        for key in keys {
-            log_guard.remove(&key);
-            batch.delete(log_key(key));
-        }
-        self.db.write(batch).map_err(rocksdb_err_to_io)?;
-        Ok(())
+        self.delete_log_range(start_index..).await
     }
 
     async fn purge(&mut self, log_id: LogIdOf<MetaTypeConfig>) -> io::Result<()> {
         *self.last_purged.write().await = Some(log_id);
         put_json(&self.db, LAST_PURGED_KEY, &Some(log_id))?;
-
-        let mut log_guard = self.log.write().await;
-        let keys: Vec<u64> = log_guard
-            .range(..=log_id.index())
-            .map(|(idx, _)| *idx)
-            .collect();
-        let mut batch = rocksdb::WriteBatch::default();
-        for key in keys {
-            log_guard.remove(&key);
-            batch.delete(log_key(key));
-        }
-        self.db.write(batch).map_err(rocksdb_err_to_io)?;
-        Ok(())
+        self.delete_log_range(..=log_id.index()).await
     }
 }
 
@@ -537,37 +525,17 @@ impl MetadataNode {
         Ok(result.data)
     }
 
+    fn unexpected_response(response: MetadataResponse) -> Status {
+        match response {
+            MetadataResponse::Error(error) => Status::failed_precondition(error),
+            other => Status::internal(format!("unexpected response: {other:?}")),
+        }
+    }
+
     fn response_as_ack(response: MetadataResponse) -> Result<(), Status> {
         match response {
             MetadataResponse::Ack => Ok(()),
-            MetadataResponse::Error(error) => Err(Status::failed_precondition(error)),
-            other => Err(Status::internal(format!("unexpected response: {other:?}"))),
-        }
-    }
-
-    fn response_as_file_info(response: MetadataResponse) -> Result<pb::FileInfo, Status> {
-        match response {
-            MetadataResponse::FileInfo(info) => Ok(info.to_proto()),
-            MetadataResponse::Error(error) => Err(Status::failed_precondition(error)),
-            other => Err(Status::internal(format!("unexpected response: {other:?}"))),
-        }
-    }
-
-    fn response_as_upload(response: MetadataResponse) -> Result<pb::UploadSession, Status> {
-        match response {
-            MetadataResponse::UploadSession(upload) => Ok(upload.to_proto()),
-            MetadataResponse::Error(error) => Err(Status::failed_precondition(error)),
-            other => Err(Status::internal(format!("unexpected response: {other:?}"))),
-        }
-    }
-
-    fn response_as_chunk_placement(
-        response: MetadataResponse,
-    ) -> Result<pb::ChunkPlacement, Status> {
-        match response {
-            MetadataResponse::ChunkPlacement(placement) => Ok(placement.to_proto()),
-            MetadataResponse::Error(error) => Err(Status::failed_precondition(error)),
-            other => Err(Status::internal(format!("unexpected response: {other:?}"))),
+            other => Err(Self::unexpected_response(other)),
         }
     }
 
@@ -606,25 +574,15 @@ impl MetadataNode {
                     existing.addr
                 )));
             }
-            if promote_to_voter && !current_voters.contains(&node_id) {
-                let mut next_voters = current_voters;
-                next_voters.insert(node_id);
-                self.inner
-                    .raft
-                    .change_membership(next_voters, false)
-                    .await
-                    .map_err(|e| self.status_from_raft_error(e))?;
-            }
-            return self.cluster_membership().await;
+        } else {
+            self.inner
+                .raft
+                .add_learner(node_id, BasicNode::new(addr), true)
+                .await
+                .map_err(|e| self.status_from_raft_error(e))?;
         }
 
-        self.inner
-            .raft
-            .add_learner(node_id, BasicNode::new(addr), true)
-            .await
-            .map_err(|e| self.status_from_raft_error(e))?;
-
-        if promote_to_voter {
+        if promote_to_voter && !current_voters.contains(&node_id) {
             let mut next_voters = current_voters;
             next_voters.insert(node_id);
             self.inner
@@ -781,9 +739,10 @@ impl pb::metadata_service_server::MetadataService for MetadataGrpc {
                 path: request.into_inner().path,
             })
             .await?;
-        Ok(Response::new(MetadataNode::response_as_file_info(
-            response,
-        )?))
+        match response {
+            MetadataResponse::FileInfo(info) => Ok(Response::new(info.to_proto())),
+            other => Err(MetadataNode::unexpected_response(other)),
+        }
     }
 
     async fn delete(
@@ -837,7 +796,10 @@ impl pb::metadata_service_server::MetadataService for MetadataGrpc {
                 lease_ttl_ms: LEASE_TTL_MS,
             })
             .await?;
-        Ok(Response::new(MetadataNode::response_as_upload(response)?))
+        match response {
+            MetadataResponse::UploadSession(upload) => Ok(Response::new(upload.to_proto())),
+            other => Err(MetadataNode::unexpected_response(other)),
+        }
     }
 
     async fn allocate_chunk(
@@ -862,9 +824,10 @@ impl pb::metadata_service_server::MetadataService for MetadataGrpc {
                 now_ms: now_millis(),
             })
             .await?;
-        Ok(Response::new(MetadataNode::response_as_chunk_placement(
-            response,
-        )?))
+        match response {
+            MetadataResponse::ChunkPlacement(placement) => Ok(Response::new(placement.to_proto())),
+            other => Err(MetadataNode::unexpected_response(other)),
+        }
     }
 
     async fn commit_upload(
@@ -900,8 +863,7 @@ impl pb::metadata_service_server::MetadataService for MetadataGrpc {
                     })
                     .await
             }
-            MetadataResponse::Error(error) => return Err(Status::failed_precondition(error)),
-            other => return Err(Status::internal(format!("unexpected response: {other:?}"))),
+            other => return Err(MetadataNode::unexpected_response(other)),
         }))
     }
 
@@ -955,8 +917,7 @@ impl pb::metadata_service_server::MetadataService for MetadataGrpc {
             MetadataResponse::HeartbeatAck { resend_inventory } => {
                 Ok(Response::new(pb::HeartbeatResponse { resend_inventory }))
             }
-            MetadataResponse::Error(error) => Err(Status::failed_precondition(error)),
-            other => Err(Status::internal(format!("unexpected response: {other:?}"))),
+            other => Err(MetadataNode::unexpected_response(other)),
         }
     }
 
@@ -1146,18 +1107,10 @@ impl RaftNetworkV2<MetaTypeConfig> for MetaNetworkClient {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<MetaTypeConfig>, openraft::error::StreamingError<MetaTypeConfig>>
     {
-        let mut client = self.client().map_err(|error| match error {
-            RPCError::Unreachable(unreachable) => {
-                openraft::error::StreamingError::Unreachable(unreachable)
-            }
-            RPCError::Network(network) => openraft::error::StreamingError::Network(network),
-            RPCError::Timeout(timeout) => openraft::error::StreamingError::Network(
-                NetworkError::from_string(timeout.to_string()),
-            ),
-            RPCError::RemoteError(remote) => openraft::error::StreamingError::Network(
-                NetworkError::from_string(remote.to_string()),
-            ),
+        let channel = self.channels.get(&self.target_node.addr).map_err(|e| {
+            openraft::error::StreamingError::Network(NetworkError::from_string(e.to_string()))
         })?;
+        let mut client = pb::raft_service_client::RaftServiceClient::new(channel);
         let response = client
             .install_snapshot(pb::InstallSnapshotRequest {
                 vote_json: encode_json(&vote)
@@ -1191,49 +1144,47 @@ async fn gc_loop(node: MetadataNode) {
             continue;
         }
 
-        let has_due = node
+        let now_ms = now_millis();
+        let due = node
             .inner
             .store
             .with_state(|state| {
                 state
                     .tombstones
                     .values()
-                    .any(|tombstone| tombstone.delete_after_unix_ms <= now_millis())
+                    .filter(|tombstone| tombstone.delete_after_unix_ms <= now_ms)
+                    .map(|tombstone| {
+                        let addrs = tombstone
+                            .replicas
+                            .iter()
+                            .map(|replica| state.chunk_server_addr(&replica.node_id))
+                            .collect::<Vec<_>>();
+                        (tombstone.chunk_id.clone(), addrs)
+                    })
+                    .collect::<Vec<_>>()
             })
             .await;
-        if !has_due {
-            continue;
-        }
-
-        let state = node.inner.store.state_snapshot().await;
-        let due = state
-            .tombstones
-            .values()
-            .filter(|tombstone| tombstone.delete_after_unix_ms <= now_millis())
-            .cloned()
-            .collect::<Vec<_>>();
         if due.is_empty() {
             continue;
         }
 
-        let state = &state;
         let node_ref = &node;
         let completed = stream::iter(due)
-            .map(|tombstone| async move {
+            .map(|(chunk_id, addrs)| async move {
                 let mut ok = true;
-                for replica in &tombstone.replicas {
-                    let Some(addr) = state.chunk_server_addr(&replica.node_id) else {
+                for addr in addrs {
+                    let Some(addr) = addr else {
                         ok = false;
                         continue;
                     };
-                    if delete_chunk(&node_ref.inner.channels, &addr, &tombstone.chunk_id)
+                    if delete_chunk(&node_ref.inner.channels, &addr, &chunk_id)
                         .await
                         .is_err()
                     {
                         ok = false;
                     }
                 }
-                ok.then_some(tombstone.chunk_id)
+                ok.then_some(chunk_id)
             })
             .buffer_unordered(GC_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -1655,27 +1606,16 @@ fn apply_begin_upload(
         bail!("path already has an active upload");
     }
 
-    let existing_file = match state.entries.get(&path) {
-        Some(NamespaceEntry::File(file)) => Some(file),
-        Some(_) => None,
-        None => None,
-    };
-    match (mode, state.entries.get(&path)) {
-        (UploadModeModel::Create, None) => {}
+    let chunk_size = match (mode, state.entries.get(&path)) {
+        (UploadModeModel::Create, None) => chunk_size,
         (UploadModeModel::Create, Some(_)) => bail!("path already exists"),
+        (UploadModeModel::Overwrite, Some(NamespaceEntry::File(_))) => chunk_size,
         (
-            UploadModeModel::Overwrite | UploadModeModel::Append | UploadModeModel::ReplaceRange,
-            Some(NamespaceEntry::File(_)),
-        ) => {}
+            UploadModeModel::Append | UploadModeModel::ReplaceRange,
+            Some(NamespaceEntry::File(file)),
+        ) => file.info.chunk_size,
         (_, Some(_)) => bail!("path is not a file"),
         (_, None) => bail!("file does not exist"),
-    }
-
-    let chunk_size = match (mode, existing_file) {
-        (UploadModeModel::Append | UploadModeModel::ReplaceRange, Some(file)) => {
-            file.info.chunk_size
-        }
-        _ => chunk_size,
     };
 
     let session = UploadSessionState {
@@ -1845,17 +1785,15 @@ fn apply_commit_upload(
         if allocation.size != chunk.size || allocation.checksum != chunk.checksum {
             bail!("chunk {} does not match its allocation", chunk.chunk_id);
         }
-        let allocated_nodes = allocation
+        if !allocation
             .replicas
             .iter()
-            .map(|replica| replica.node_id.clone())
-            .collect::<Vec<_>>();
-        let committed_nodes = chunk
-            .replicas
-            .iter()
-            .map(|replica| replica.node_id.clone())
-            .collect::<Vec<_>>();
-        if allocated_nodes != committed_nodes {
+            .map(|replica| replica.node_id.as_str())
+            .eq(chunk
+                .replicas
+                .iter()
+                .map(|replica| replica.node_id.as_str()))
+        {
             bail!(
                 "chunk {} replica set does not match allocation",
                 chunk.chunk_id

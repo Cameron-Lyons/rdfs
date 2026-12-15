@@ -1,6 +1,6 @@
 use crate::chunk::send_chunk;
 use crate::erasure::ErasureCoder;
-use crate::net::ChannelCache;
+use crate::net::{ChannelCache, status_leader_hint};
 use crate::pb;
 use crate::util::checksum_hex;
 use anyhow::{Result, bail};
@@ -121,19 +121,25 @@ impl Client {
         .await
     }
 
-    pub async fn cluster_membership(&self) -> Result<pb::ClusterMembership> {
-        let membership = self
-            .call_metadata(|client| {
-                Box::pin(async move {
-                    client
-                        .get_cluster_membership(pb::Empty {})
-                        .await
-                        .map(|response| response.into_inner())
-                })
-            })
-            .await?;
+    async fn call_membership<F>(&self, operation: F) -> Result<pb::ClusterMembership>
+    where
+        F: for<'a> FnMut(&'a mut MetadataClient) -> MetadataFuture<'a, pb::ClusterMembership>,
+    {
+        let membership = self.call_metadata(operation).await?;
         self.replace_metadata_addrs(&membership).await;
         Ok(membership)
+    }
+
+    pub async fn cluster_membership(&self) -> Result<pb::ClusterMembership> {
+        self.call_membership(|client| {
+            Box::pin(async move {
+                client
+                    .get_cluster_membership(pb::Empty {})
+                    .await
+                    .map(|response| response.into_inner())
+            })
+        })
+        .await
     }
 
     pub async fn add_metadata_node(
@@ -147,19 +153,16 @@ impl Client {
             addr: addr.into(),
             promote_to_voter,
         };
-        let membership = self
-            .call_metadata(|client| {
-                let request = request.clone();
-                Box::pin(async move {
-                    client
-                        .add_metadata_node(request)
-                        .await
-                        .map(|response| response.into_inner())
-                })
+        self.call_membership(|client| {
+            let request = request.clone();
+            Box::pin(async move {
+                client
+                    .add_metadata_node(request)
+                    .await
+                    .map(|response| response.into_inner())
             })
-            .await?;
-        self.replace_metadata_addrs(&membership).await;
-        Ok(membership)
+        })
+        .await
     }
 
     pub async fn remove_metadata_node(
@@ -171,18 +174,15 @@ impl Client {
             node_id,
             retain_as_learner,
         };
-        let membership = self
-            .call_metadata(|client| {
-                Box::pin(async move {
-                    client
-                        .remove_metadata_node(request)
-                        .await
-                        .map(|response| response.into_inner())
-                })
+        self.call_membership(|client| {
+            Box::pin(async move {
+                client
+                    .remove_metadata_node(request)
+                    .await
+                    .map(|response| response.into_inner())
             })
-            .await?;
-        self.replace_metadata_addrs(&membership).await;
-        Ok(membership)
+        })
+        .await
     }
 
     pub async fn replace_metadata_node(
@@ -196,19 +196,16 @@ impl Client {
             new_node_id,
             new_addr: new_addr.into(),
         };
-        let membership = self
-            .call_metadata(|client| {
-                let request = request.clone();
-                Box::pin(async move {
-                    client
-                        .replace_metadata_node(request)
-                        .await
-                        .map(|response| response.into_inner())
-                })
+        self.call_membership(|client| {
+            let request = request.clone();
+            Box::pin(async move {
+                client
+                    .replace_metadata_node(request)
+                    .await
+                    .map(|response| response.into_inner())
             })
-            .await?;
-        self.replace_metadata_addrs(&membership).await;
-        Ok(membership)
+        })
+        .await
     }
 
     pub async fn open_reader(&self, path: &str) -> Result<FileReader> {
@@ -406,30 +403,22 @@ impl Client {
         }
     }
 
-    async fn report_replica_failure(
-        &self,
-        chunk_id: String,
-        node_id: String,
-        reason: String,
-    ) -> Result<()> {
-        self.call_metadata(|client| {
-            let request = pb::ReportReplicaFailureRequest {
-                chunk_id: chunk_id.clone(),
-                node_id: node_id.clone(),
-                reason: reason.clone(),
-            };
-            Box::pin(async move { client.report_replica_failure(request).await.map(|_| ()) })
-        })
-        .await
-    }
-
     async fn report_replica_failure_best_effort(
         &self,
         chunk_id: String,
         node_id: String,
         reason: String,
     ) {
-        let _ = self.report_replica_failure(chunk_id, node_id, reason).await;
+        let _ = self
+            .call_metadata(|client| {
+                let request = pb::ReportReplicaFailureRequest {
+                    chunk_id: chunk_id.clone(),
+                    node_id: node_id.clone(),
+                    reason: reason.clone(),
+                };
+                Box::pin(async move { client.report_replica_failure(request).await.map(|_| ()) })
+            })
+            .await;
     }
 }
 
@@ -875,17 +864,6 @@ async fn read_replica(
         bail!("checksum mismatch while reading chunk");
     }
     Ok(bytes)
-}
-
-fn status_leader_hint(status: &Status) -> Option<String> {
-    status.message().strip_prefix("leader=").and_then(|value| {
-        let value = value.trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_string())
-        }
-    })
 }
 
 #[cfg(test)]

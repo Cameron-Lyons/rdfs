@@ -53,3 +53,12 @@ impl ChannelCache {
             .clone())
     }
 }
+
+pub(crate) fn status_leader_hint(status: &tonic::Status) -> Option<String> {
+    status
+        .message()
+        .strip_prefix("leader=")
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .map(str::to_string)
+}
