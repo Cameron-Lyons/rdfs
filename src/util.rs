@@ -27,9 +27,10 @@ pub fn now_millis() -> u64 {
 }
 
 /// Generates a unique 128-bit hex identifier by hashing a caller-supplied
-/// scope (e.g. the node id) together with the wall clock, the process id,
-/// and a process-wide counter. The counter makes ids unique within a
-/// process, the clock and pid across restarts, and the scope across nodes.
+/// scope, such as the node id, with the wall clock, the process id, and a
+/// process-wide counter. The counter keeps ids unique within a process. The
+/// clock and process id distinguish ids across restarts, and the scope
+/// distinguishes ids across nodes.
 pub fn unique_id(scope: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
