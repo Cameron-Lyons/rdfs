@@ -8,6 +8,7 @@ use rocksdb::{DB, Options};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ struct LocalChunkRecord {
 pub struct ChunkStore {
     data_dir: PathBuf,
     db: Arc<DB>,
-    chunks: RwLock<BTreeMap<String, LocalChunkRecord>>,
+    chunks: RwLock<BTreeMap<String, Arc<LocalChunkRecord>>>,
     capacity: u64,
     /// Bytes stored plus bytes reserved by in-flight writes. Kept as a
     /// counter so capacity checks and heartbeats do not scan every record.
@@ -63,7 +64,7 @@ impl ChunkStore {
                 continue;
             }
             let chunk: LocalChunkRecord = serde_json::from_slice(&value)?;
-            chunks.insert(chunk.chunk_id.clone(), chunk);
+            chunks.insert(chunk.chunk_id.clone(), Arc::new(chunk));
         }
         let used_bytes = chunks.values().map(|chunk| chunk.size).sum();
         Ok(Arc::new(Self {
@@ -85,7 +86,7 @@ impl ChunkStore {
         size: u64,
     ) -> Result<ChunkWriter> {
         self.reserve(size)?;
-        let file_name = format!("{chunk_id}.chunk");
+        let file_name = chunk_file_name(chunk_id);
         let path = self.data_dir.join("chunks").join(&file_name);
         let tmp_path = self
             .data_dir
@@ -139,7 +140,7 @@ impl ChunkStore {
         self.used_bytes.fetch_sub(size, Ordering::Relaxed);
     }
 
-    async fn record(&self, chunk_id: &str) -> Option<LocalChunkRecord> {
+    async fn record(&self, chunk_id: &str) -> Option<Arc<LocalChunkRecord>> {
         self.chunks.read().await.get(chunk_id).cloned()
     }
 
@@ -147,20 +148,34 @@ impl ChunkStore {
         self.data_dir.join("chunks").join(&record.file_name)
     }
 
+    /// Deletes a chunk and any file that `discard` left behind. Succeeds if the
+    /// chunk is already gone, because garbage collection retries until every
+    /// server that held a copy confirms the delete.
     pub async fn delete_chunk(&self, chunk_id: &str) -> Result<()> {
-        let record = self
-            .chunks
-            .read()
-            .await
-            .get(chunk_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("chunk not found"))?;
-        let path = self.chunk_path(&record);
+        let file_name = chunk_file_name(chunk_id);
+        let path = self.data_dir.join("chunks").join(file_name);
         let _ = fs::remove_file(path).await;
         self.db.delete(chunk_key(chunk_id))?;
-        if self.chunks.write().await.remove(chunk_id).is_some() {
+        if let Some(record) = self.chunks.write().await.remove(chunk_id) {
             self.release(record.size);
         }
+        Ok(())
+    }
+
+    /// Stops listing a copy that turned out to be corrupt or missing. If it
+    /// stayed in the inventory, the next full heartbeat would vouch for it again
+    /// and cancel its repair. A corrupt file stays on disk because it may be the
+    /// last copy; a repair to this server replaces it.
+    async fn discard(&self, record: &Arc<LocalChunkRecord>) -> Result<()> {
+        let mut chunks = self.chunks.write().await;
+        // A repair may have replaced the copy since `record` was looked up.
+        let listed = chunks.get(&record.chunk_id);
+        if listed.is_none_or(|listed| !Arc::ptr_eq(listed, record)) {
+            return Ok(());
+        }
+        chunks.remove(&record.chunk_id);
+        self.release(record.size);
+        self.db.delete(chunk_key(&record.chunk_id))?;
         Ok(())
     }
 
@@ -232,7 +247,6 @@ impl ChunkWriter {
             .ok_or_else(|| anyhow::anyhow!("chunk writer already finished"))?;
         file.sync_data().await?;
         drop(file);
-        fs::rename(&self.tmp_path, &self.path).await?;
 
         let record = LocalChunkRecord {
             chunk_id: self.chunk_id.clone(),
@@ -240,15 +254,15 @@ impl ChunkWriter {
             size: self.expected_size,
             file_name: self.file_name.clone(),
         };
+        // Hold the lock across all three steps so that `discard` cannot delete
+        // the record of a copy that is being replaced.
+        let mut chunks = self.store.chunks.write().await;
+        fs::rename(&self.tmp_path, &self.path).await?;
         self.store
             .db
             .put(chunk_key(&self.chunk_id), serde_json::to_vec(&record)?)?;
-        let previous = self
-            .store
-            .chunks
-            .write()
-            .await
-            .insert(self.chunk_id.clone(), record);
+        let previous = chunks.insert(self.chunk_id.clone(), Arc::new(record));
+        drop(chunks);
         if let Some(previous) = previous {
             self.store.release(previous.size);
         }
@@ -530,9 +544,15 @@ impl pb::chunk_service_server::ChunkService for ChunkGrpc {
             .record(&request.chunk_id)
             .await
             .ok_or_else(|| Status::not_found("chunk not found"))?;
-        let file = fs::File::open(store.chunk_path(&record))
-            .await
-            .map_err(internal_status)?;
+        let file = match fs::File::open(store.chunk_path(&record)).await {
+            Ok(file) => file,
+            Err(error) => {
+                if error.kind() == ErrorKind::NotFound {
+                    let _ = store.discard(&record).await;
+                }
+                return Err(internal_status(error));
+            }
+        };
 
         let metadata = pb::GetChunkResponse {
             item: Some(pb::get_chunk_response::Item::Metadata(pb::ChunkMetadata {
@@ -544,9 +564,10 @@ impl pb::chunk_service_server::ChunkService for ChunkGrpc {
         };
 
         let state = GetChunkState {
+            store: store.clone(),
+            record,
             file,
             hasher: Sha256::new(),
-            checksum: record.checksum,
             done: false,
         };
         let data_stream = stream::unfold(state, |mut state| async move {
@@ -558,9 +579,10 @@ impl pb::chunk_service_server::ChunkService for ChunkGrpc {
                 Ok(0) => {
                     state.done = true;
                     let calculated = digest_hex(std::mem::take(&mut state.hasher));
-                    if calculated == state.checksum {
+                    if calculated == state.record.checksum {
                         None
                     } else {
+                        let _ = state.store.discard(&state.record).await;
                         Some((Err(Status::data_loss("chunk checksum mismatch")), state))
                     }
                 }
@@ -598,9 +620,10 @@ impl pb::chunk_service_server::ChunkService for ChunkGrpc {
 }
 
 struct GetChunkState {
+    store: Arc<ChunkStore>,
+    record: Arc<LocalChunkRecord>,
     file: fs::File,
     hasher: Sha256,
-    checksum: String,
     done: bool,
 }
 
@@ -716,10 +739,155 @@ fn status_leader_hint(status: &Status) -> Option<String> {
     })
 }
 
+fn chunk_file_name(chunk_id: &str) -> String {
+    format!("{chunk_id}.chunk")
+}
+
 fn chunk_key(chunk_id: &str) -> String {
     format!("{CHUNK_KEY_PREFIX}{chunk_id}")
 }
 
 fn internal_status(error: impl ToString) -> Status {
     Status::internal(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pb::chunk_service_server::ChunkService;
+    use crate::util::{checksum_hex, unique_id};
+
+    const CHUNK_ID: &str = "chunk";
+    const DATA: &[u8] = b"healthy bytes";
+
+    struct TestServer {
+        grpc: ChunkGrpc,
+        data_dir: PathBuf,
+    }
+
+    impl TestServer {
+        /// Opens a chunkserver that stores one healthy copy of `DATA`.
+        async fn with_chunk() -> Result<Self> {
+            let data_dir = std::env::temp_dir().join(format!("rdfs-chunk-{}", unique_id("test")));
+            let server = ChunkServer::open(ChunkServerConfig {
+                node_id: "chunk-1".to_string(),
+                addr: "127.0.0.1:0".to_string(),
+                data_dir: data_dir.clone(),
+                metadata_addrs: Vec::new(),
+                capacity: 1 << 20,
+            })
+            .await?;
+            let server = Self {
+                grpc: ChunkGrpc { server },
+                data_dir,
+            };
+            server.write().await?;
+            assert!(server.lists_chunk().await?);
+            Ok(server)
+        }
+
+        fn store(&self) -> &Arc<ChunkStore> {
+            &self.grpc.server.inner.store
+        }
+
+        fn chunk_file(&self) -> PathBuf {
+            let file_name = chunk_file_name(CHUNK_ID);
+            self.data_dir.join("chunks").join(file_name)
+        }
+
+        async fn write(&self) -> Result<()> {
+            let mut writer = self
+                .store()
+                .begin_write(CHUNK_ID, &checksum_hex(DATA), DATA.len() as u64)
+                .await?;
+            writer.append(DATA).await?;
+            writer.finish().await
+        }
+
+        async fn open_read(&self) -> Result<ChunkStream> {
+            let request = pb::GetChunkRequest {
+                chunk_id: CHUNK_ID.to_string(),
+            };
+            let response = self.grpc.get_chunk(Request::new(request)).await?;
+            Ok(response.into_inner())
+        }
+
+        /// Whether the chunk is in the inventory. The persisted record and the
+        /// space accounting must agree, or a restart would bring the copy back.
+        async fn lists_chunk(&self) -> Result<bool> {
+            let listed = !self.store().inventory().await.is_empty();
+            let persisted = self.store().db.get(chunk_key(CHUNK_ID))?.is_some();
+            assert_eq!(persisted, listed);
+            assert_eq!(self.store().used() > 0, listed);
+            Ok(listed)
+        }
+
+        fn close(self) -> Result<()> {
+            let Self { grpc, data_dir } = self;
+            drop(grpc);
+            std::fs::remove_dir_all(data_dir)?;
+            Ok(())
+        }
+    }
+
+    async fn read_to_end(mut stream: ChunkStream) -> Result<()> {
+        while let Some(item) = stream.next().await {
+            item?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_copy_leaves_the_inventory_until_it_is_replaced() -> Result<()> {
+        let server = TestServer::with_chunk().await?;
+
+        fs::write(server.chunk_file(), b"corrupt bytes").await?;
+        assert!(read_to_end(server.open_read().await?).await.is_err());
+        assert!(!server.lists_chunk().await?);
+        assert!(server.open_read().await.is_err());
+
+        server.write().await?;
+        assert!(server.lists_chunk().await?);
+        read_to_end(server.open_read().await?).await?;
+        server.close()
+    }
+
+    #[tokio::test]
+    async fn missing_copy_leaves_the_inventory() -> Result<()> {
+        let server = TestServer::with_chunk().await?;
+
+        fs::remove_file(server.chunk_file()).await?;
+        assert!(server.open_read().await.is_err());
+        assert!(!server.lists_chunk().await?);
+        server.close()
+    }
+
+    #[tokio::test]
+    async fn deleting_a_discarded_copy_succeeds_and_removes_its_file() -> Result<()> {
+        let server = TestServer::with_chunk().await?;
+
+        fs::write(server.chunk_file(), b"corrupt bytes").await?;
+        assert!(read_to_end(server.open_read().await?).await.is_err());
+        assert!(server.chunk_file().exists());
+
+        server.store().delete_chunk(CHUNK_ID).await?;
+        assert!(!server.chunk_file().exists());
+        server.store().delete_chunk(CHUNK_ID).await?;
+        assert!(!server.lists_chunk().await?);
+        server.close()
+    }
+
+    #[tokio::test]
+    async fn copy_replaced_during_a_corrupt_read_stays_in_the_inventory() -> Result<()> {
+        let server = TestServer::with_chunk().await?;
+
+        fs::write(server.chunk_file(), b"corrupt bytes").await?;
+        let corrupt_read = server.open_read().await?;
+        server.write().await?;
+        assert!(read_to_end(corrupt_read).await.is_err());
+
+        assert!(server.lists_chunk().await?);
+        read_to_end(server.open_read().await?).await?;
+        server.close()
+    }
 }

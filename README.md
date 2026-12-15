@@ -18,7 +18,7 @@ RDFS is a gRPC-based distributed file store with Raft-backed metadata, immutable
 - Writers upload chunks to a primary replica. Replicas form a forwarding chain that writes and relays frames downstream. The primary acknowledges the write only after every replica in the chain verifies the chunk.
 - `CommitUpload` atomically swaps the visible file manifest, so uncommitted uploads remain invisible.
 - Metadata nodes check a leader lease before serving reads. Readers fetch multiple chunks concurrently and verify each chunk against its manifest checksum.
-- Readers report corrupt or unreadable chunk replicas to metadata so the repair loop can restore replication.
+- Readers report corrupt or unreadable chunk replicas to metadata so the repair loop can restore replication. A chunkserver that finds its copy corrupt or missing drops it from its inventory, so a later heartbeat cannot cancel the repair.
 - Chunkserver heartbeats carry an inventory digest and send the full inventory only when it changes, so steady-state heartbeats stay constant in size. Inventory reconciliation adds restarted replicas back to fresh manifests.
 - Peers reuse cached, lazily connected gRPC channels instead of dialing a new connection per RPC.
 - The metadata cluster supports online membership changes: adding learners, promoting voters, removing dead nodes, and replacing failed voters.
