@@ -369,6 +369,56 @@ async fn write_at_overwrites_arbitrary_ranges() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_write_at_calls_do_not_lose_updates() -> anyhow::Result<()> {
+    let cluster = start_cluster().await?;
+    let client = Client::new(cluster.meta_addrs.clone())?;
+    let _ = client.mkdir("/race").await?;
+
+    // A single chunk, so every write below rewrites that chunk and carries
+    // the other writes' bytes over from the manifest it read.
+    let options = WriteOptions {
+        chunk_size: 1024,
+        ..WriteOptions::default()
+    };
+    let mut expected = patterned_bytes(1024);
+    let mut writer = client.create_writer("/race/data.bin", options).await?;
+    writer.write(&expected).await?;
+    writer.commit().await?;
+
+    // The writes contend for the path's upload lease and so run one at a
+    // time. Each must read the manifest only after taking the lease: a
+    // manifest read before it can predate another write's commit, and
+    // splicing that stale chunk back in silently undoes the other write.
+    let writes = (0..4u8)
+        .map(|i| (usize::from(i) * 200 + 10, vec![0xa0 | i; 50]))
+        .collect::<Vec<_>>();
+    let tasks = writes
+        .iter()
+        .cloned()
+        .map(|(offset, data)| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .write_at("/race/data.bin", offset as u64, &data)
+                    .await
+            })
+        })
+        .collect::<Vec<_>>();
+    for task in tasks {
+        task.await??;
+    }
+
+    for (offset, data) in &writes {
+        expected[*offset..*offset + data.len()].copy_from_slice(data);
+    }
+    let reader = client.open_reader("/race/data.bin").await?;
+    assert_eq!(reader.read_all().await?, expected);
+
+    cluster.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn erasure_coded_files_round_trip_and_survive_corruption() -> anyhow::Result<()> {
     let cluster = start_cluster().await?;
     let client = Client::new(cluster.meta_addrs.clone())?;
