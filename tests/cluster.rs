@@ -123,7 +123,7 @@ async fn start_cluster() -> anyhow::Result<TestCluster> {
     tokio::fs::create_dir_all(&root_dir).await?;
 
     let mut meta_nodes = Vec::new();
-    for id in [2u64, 3] {
+    for id in [2u64, 3, 1] {
         let peers = meta_nodes
             .iter()
             .map(|node: &MetadataNode| (node.id(), node.addr().to_string()))
@@ -137,18 +137,7 @@ async fn start_cluster() -> anyhow::Result<TestCluster> {
         .await?;
         meta_nodes.push(node);
     }
-    let peers = meta_nodes
-        .iter()
-        .map(|node| (node.id(), node.addr().to_string()))
-        .collect::<BTreeMap<_, _>>();
-    let bootstrap_node = MetadataNode::open(MetadataNodeConfig {
-        id: 1,
-        addr: EPHEMERAL.to_string(),
-        data_dir: root_dir.join("meta-1"),
-        peers,
-    })
-    .await?;
-    meta_nodes.insert(0, bootstrap_node);
+    meta_nodes.rotate_right(1);
 
     let meta_addrs = meta_nodes
         .iter()

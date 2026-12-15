@@ -1,5 +1,5 @@
 use crate::model::ChunkInventoryEntry;
-use crate::net::ChannelCache;
+use crate::net::{ChannelCache, status_leader_hint};
 use crate::pb;
 use crate::util::digest_hex;
 use anyhow::{Context, Result, bail};
@@ -726,17 +726,6 @@ async fn send_heartbeat(
         .map_err(|e| Status::unavailable(e.to_string()))?;
     let mut client = pb::metadata_service_client::MetadataServiceClient::new(channel);
     Ok(client.heartbeat(request).await?.into_inner())
-}
-
-fn status_leader_hint(status: &Status) -> Option<String> {
-    status.message().strip_prefix("leader=").and_then(|msg| {
-        let msg = msg.trim();
-        if msg.is_empty() {
-            None
-        } else {
-            Some(msg.to_string())
-        }
-    })
 }
 
 fn chunk_file_name(chunk_id: &str) -> String {
